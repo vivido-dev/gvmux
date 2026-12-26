@@ -249,6 +249,104 @@ pub fn attach_arguments(session: &str, instance: &str) -> Vec<String> {
     ]
 }
 
+/// A single pane operation. Input always targets an explicit pane.
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub enum PaneOperation {
+    Grid {
+        since: Option<u64>,
+        history: Option<u16>,
+    },
+    Typing {
+        text: String,
+    },
+    Paste {
+        text: String,
+    },
+    Key {
+        key: String,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+}
+
+/// Execute one operation against the displayed instance and revision.
+///
+/// # Errors
+///
+/// Fails on stale targets, invalid requests or command failures.
+pub fn operate(
+    program: &Program,
+    session: &str,
+    instance: &str,
+    revision: u64,
+    pane: u64,
+    op: PaneOperation,
+) -> Result<Value, Error> {
+    use serde_json::json;
+    let (method, params) = match op {
+        PaneOperation::Grid {
+            since,
+            history: None,
+        } => (
+            "get_grid",
+            json!({"start_line":null,"row_count":null,"since_screen":since}),
+        ),
+        PaneOperation::Grid {
+            since: None,
+            history: Some(n @ 1..=100),
+        } => (
+            "get_grid",
+            json!({"start_line":-i32::from(n),"row_count":n,"since_screen":null}),
+        ),
+        PaneOperation::Typing { text } => ("typing", json!({"text":text,"report":false})),
+        PaneOperation::Paste { text } => ("paste", json!({"text":text,"report":false})),
+        PaneOperation::Key { key, modifiers } if modifiers.len() <= 4 && key.len() <= 32 => (
+            "key",
+            json!({"key":key,"modifiers":modifiers,"repeat":1,"report":false}),
+        ),
+        _ => return Err(Error::Unsupported),
+    };
+    let plan = Plan::on(instance)
+        .step(json!({"id":"pane_operation","method":method,"pane_id":pane,
+        "expect":{"layout_sequence":revision},"params":params}));
+    let mut result = run_plan(program, session, &plan, READ_TIMEOUT, &Cancel::default())?;
+    Ok(result[1].take())
+}
+
+/// Send only while the agent is still in the displayed conversation.
+///
+/// # Errors
+///
+/// Returns an error if identity or readiness changed, or delivery was uncertain.
+pub fn reply(
+    program: &Program,
+    session: &str,
+    instance: &str,
+    pane: u64,
+    conversation: &Conversation,
+    text: &str,
+) -> Result<(), Error> {
+    let plan = Plan::prompt(
+        instance,
+        pane,
+        &conversation.kind,
+        conversation.status,
+        text,
+    )
+    .filter(|_| conversation.id.is_some() || conversation.path.is_some())
+    .ok_or(Failure::AgentChanged)?
+    .guard_conversation(conversation);
+    run_plan(
+        program,
+        session,
+        &plan,
+        Duration::from_millis(plan::PROMPT_TIMEOUT_MS) + TRANSPORT_MARGIN,
+        &Cancel::default(),
+    )
+    .map(drop)
+}
+
 fn run_plan(
     program: &Program,
     session: &str,

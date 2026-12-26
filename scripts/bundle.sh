@@ -3,14 +3,17 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-cargo build --release --bin gvmux
+cargo build --release -p gvmux -p gvmux-server --bins
 
 app=target/gvmux.app
 version=$(cargo metadata --no-deps --format-version 1 |
     plutil -extract packages.0.version raw -o - -)
 
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp macos/Mobile.command "$app/Contents/Resources/"
+cp target/release/gvmux-server "$app/Contents/MacOS/"
+codesign --force --sign - "$app/Contents/MacOS/gvmux-server"
 cp macos/Info.plist "$app/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 cp target/release/gvmux "$app/Contents/MacOS/gvmux"

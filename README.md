@@ -8,7 +8,12 @@ gvmux only looks and attaches. Sessions belong to `vvmux`: they keep running whe
 you quit gvmux, and when it crashes. Everything you see here is also available from any terminal
 with `vvmux attach`.
 
-It runs on macOS for now.
+The desktop window runs on macOS. The [native iOS and Android companions](docs/mobile-architecture.md)
+connect to an opt-in service on macOS or Linux over a LAN or private VPN. They can browse sessions,
+read and answer agents, and operate one text pane at a time.
+
+In the Mac app, click **Mobile devices…** to open the server and pairing controls in Terminal.
+A paired device has shell access to your sessions. Keep pairing codes private.
 
 ## Run it
 
@@ -62,4 +67,5 @@ Vivido configuration, including fonts, colors and key bindings.
 
 ## Develop
 
+Use `cargo test --workspace --all-targets` to include the shared core and mobile service.
 See [AGENTS.md](AGENTS.md) for how the code is organized and what to run.

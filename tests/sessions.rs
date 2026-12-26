@@ -284,16 +284,7 @@ fn a_stream_announces_changes_and_a_clean_end_for_its_own_session() {
 }
 
 /// A stand-in for Claude Code: it records what is typed at it and says that it started working.
-const AGENT: &str = r#"#!/bin/sh
-log="$1"
-echo ready
-while IFS= read -r line; do
-    n=$((n + 1))
-    printf '{"type":"user","uuid":"u%s","message":{"role":"user","content":"%s"}}\n' "$n" "$line" >> "$log"
-    "$VVMUX_TEST_BIN" msg -t "$2" report-agent --pane-id "$3" --agent claude --state working \
-        --source fake --sequence $((n + 100)) > /dev/null
-done
-"#;
+const AGENT: &str = include_str!("fake-claude.sh");
 
 struct FakeAgent {
     session: &'static str,
@@ -479,8 +470,9 @@ fn the_app_talks_to_the_agent_on_screen() {
             let tab = &layout.tabs[0];
             tab.panes[0].agent.as_ref().map(|_| tab.id)
         });
-        assert_eq!(agents[0].and(agents[1]), agents[1]);
-        agents[0].and(agents[1])
+        let (api, docs) = (agents[0]?, agents[1]?);
+        assert_eq!(api, docs);
+        Some(api)
     });
 
     desk.model.open_chat("api", tab, 1);
@@ -613,5 +605,102 @@ fn a_foreign_program_is_not_mistaken_for_vvmux() {
             .status()
             .unwrap()
             .success()
+    );
+}
+
+#[test]
+fn mobile_input_is_bound_to_the_displayed_pane() {
+    use client::PaneOperation::{Grid, Key, Paste, Typing};
+    let world = World::new();
+    for name in ["mobile", "neighbor"] {
+        client::create(&world.program, name).unwrap();
+    }
+    let a = world.layout("mobile");
+    let b = world.layout("neighbor");
+    let pane = a.tabs[0].panes[0].id;
+    assert_eq!(pane, b.tabs[0].panes[0].id);
+    let run = |name, op| client::operate(&world.program, name, &a.instance, a.revision, pane, op);
+    assert_eq!(
+        run(
+            "neighbor",
+            Typing {
+                text: "wrong".into()
+            }
+        )
+        .unwrap_err(),
+        Error::Declined(Failure::Replaced)
+    );
+    run(
+        "mobile",
+        Typing {
+            text: "echo ".into(),
+        },
+    )
+    .unwrap();
+    run(
+        "mobile",
+        Paste {
+            text: "mobile-test".into(),
+        },
+    )
+    .unwrap();
+    run(
+        "mobile",
+        Key {
+            key: "Enter".into(),
+            modifiers: vec![],
+        },
+    )
+    .unwrap();
+    let grid = run(
+        "mobile",
+        Grid {
+            since: None,
+            history: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(grid["pane_id"], pane);
+    let since = Some(grid["screen_sequence"].as_u64().unwrap());
+    run(
+        "mobile",
+        Grid {
+            since,
+            history: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(world.layout("neighbor").instance, b.instance);
+}
+
+#[test]
+fn mobile_chat_refuses_a_stale_conversation() {
+    let world = World::new();
+    install_provider(&world);
+    let agent = start_agent(&world, "mobile");
+    receive(&agent.updates, "ready", |update| {
+        says(update, "I am mobile").then_some(())
+    });
+    let seen = client::conversation(
+        &world.program,
+        "mobile",
+        &agent.instance,
+        1,
+        &Cancel::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let mut stale = seen.clone();
+    stale.id = Some("previous".into());
+    let send = |c, text| client::reply(&world.program, "mobile", &agent.instance, 1, c, text);
+    send(&stale, "wrong chat").unwrap_err();
+    send(&seen, "right chat").unwrap();
+    receive(&agent.updates, "reply", |update| {
+        says(update, "right chat").then_some(())
+    });
+    assert!(
+        !fs::read_to_string(agent.log)
+            .unwrap()
+            .contains("wrong chat")
     );
 }

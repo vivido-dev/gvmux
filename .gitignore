@@ -6,3 +6,9 @@ target/
 
 # macOS
 .DS_Store
+ios-native/*.xcodeproj/
+android-native/.gradle/
+android-native/.kotlin/
+android-native/**/build/
+android-native/local.properties
+android-native/.idea/

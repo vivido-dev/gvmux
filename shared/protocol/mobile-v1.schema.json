@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gvmux.mobile.v1 commands",
+  "type": "object",
+  "required": ["op"],
+  "properties": {
+    "op": {"enum":["sessions","layout","chat","grid","create","tab","focus","prompt","typing","key","paste"]},
+    "session": {"type":"string","pattern":"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$"},
+    "instance": {"type":"string","minLength":1,"maxLength":256},
+    "pane": {"type":"integer","minimum":1},
+    "tab": {"type":"integer","minimum":1},
+    "revision": {"type":"integer","minimum":0},
+    "history": {"type":"integer","minimum":1,"maximum":100},
+    "limit": {"type":"integer","minimum":1,"maximum":500},
+    "identity": {"type":"string","pattern":"^[0-9a-f]{64}$"},
+    "status": {"enum":["idle","done"]},
+    "text": {"type":"string"},
+    "key": {"type":"string","maxLength":32},
+    "modifiers": {"type":"array","maxItems":4,"items":{"enum":["Shift","Ctrl","Alt","Super"]}}
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {"if":{"properties":{"op":{"not":{"const":"sessions"}}}},"then":{"required":["session"]}},
+    {"if":{"properties":{"op":{"not":{"enum":["sessions","create","layout"]}}}},"then":{"required":["instance"]}},
+    {"if":{"properties":{"op":{"enum":["chat","grid","focus","prompt","typing","key","paste"]}}},"then":{"required":["pane"]}},
+    {"if":{"properties":{"op":{"enum":["grid","focus","typing","key","paste"]}}},"then":{"required":["revision"]}},
+    {"if":{"properties":{"op":{"const":"focus"}}},"then":{"required":["tab"]}},
+    {"if":{"properties":{"op":{"const":"prompt"}}},"then":{"required":["identity","status","text"]}},
+    {"if":{"properties":{"op":{"enum":["typing","paste"]}}},"then":{"required":["text"]}},
+    {"if":{"properties":{"op":{"const":"key"}}},"then":{"required":["key"]}}
+  ]
+}

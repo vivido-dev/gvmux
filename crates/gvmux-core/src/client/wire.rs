@@ -44,7 +44,7 @@ pub struct Inventory {
 }
 
 /// One consistent reading of a session.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Layout {
     /// The live server's identity, used by every guard.
     pub instance: String,
@@ -57,7 +57,7 @@ pub struct Layout {
 }
 
 /// One tab.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Tab {
     /// Stable identity within the instance.
     pub id: u64,
@@ -72,7 +72,7 @@ pub struct Tab {
 }
 
 /// One pane.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Pane {
     /// Stable identity within the instance.
     pub id: u64,
@@ -91,7 +91,7 @@ pub struct Pane {
 }
 
 /// An agent recognized in a pane.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Agent {
     /// Provider identifier such as `claude`.
     pub kind: String,
@@ -106,7 +106,8 @@ pub struct Agent {
 }
 
 /// What an agent is doing, as `vvmux` reports it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AgentStatus {
     /// Waiting for a decision.
     Blocked,

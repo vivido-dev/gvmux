@@ -163,7 +163,22 @@ impl Follower {
         session: String,
         instance: String,
         pane: u64,
-        report: impl FnMut(Update) + Send + 'static,
+        mut report: impl FnMut(Update) + Send + 'static,
+    ) -> Self {
+        Self::start_identified(program, session, instance, pane, move |_, update| {
+            report(update)
+        })
+    }
+
+    /// Report the exact conversation that produced each update.
+    ///
+    /// The identity is private. Never send paths or provider IDs to clients.
+    pub fn start_identified(
+        program: Program,
+        session: String,
+        instance: String,
+        pane: u64,
+        report: impl FnMut(Option<&Conversation>, Update) + Send + 'static,
     ) -> Self {
         let (requests, receiver) = mpsc::channel();
         let cancel = Cancel::default();
@@ -216,7 +231,7 @@ struct Worker<F> {
     last: Option<Update>,
 }
 
-impl<F: FnMut(Update)> Worker<F> {
+impl<F: FnMut(Option<&Conversation>, Update)> Worker<F> {
     fn run(&mut self, requests: &mpsc::Receiver<Request>) {
         let mut identify_at = Instant::now();
         loop {
@@ -337,7 +352,7 @@ impl<F: FnMut(Update)> Worker<F> {
         };
         if self.last.as_ref().is_none_or(|last| !last.same_as(&update)) {
             self.last = Some(update.clone());
-            (self.report)(update);
+            (self.report)(self.conversation.as_ref(), update);
         }
     }
 }
@@ -514,6 +529,35 @@ fn single_line(text: &str) -> String {
     text.lines()
         .find_map(|line| client::wire::clean(Some(line), MAX_SUMMARY_CHARS))
         .unwrap_or_default()
+}
+
+/// Read a bounded conversation window for an explicit agent identity.
+pub fn snapshot(conversation: &Conversation, expanded: bool) -> View {
+    let window = if expanded {
+        MAX_WINDOW_BYTES
+    } else {
+        FIRST_WINDOW_BYTES
+    };
+    match open(conversation, window) {
+        Source::File {
+            mut tail,
+            mut parser,
+            ..
+        } => {
+            if !matches!(
+                tail.poll(&mut |offset, line| parser.line(offset, line)),
+                Ok(tail::Progress::Same)
+            ) {
+                return View::Absent(Absent::Unreadable);
+            }
+            View::Open {
+                items: parser.items(),
+                earlier: !expanded && tail.has_earlier(),
+            }
+        }
+        Source::Absent(reason) => View::Absent(reason),
+        Source::Unknown => View::Looking,
+    }
 }
 
 #[cfg(test)]

@@ -99,6 +99,8 @@ pub enum Action {
     Refresh,
     /// Choose the `vvmux` program.
     Locate,
+    /// Open mobile device management on this computer.
+    MobileDevices,
     /// Type into the filter.
     FocusFilter,
     /// Empty the filter.
@@ -130,6 +132,8 @@ pub enum Action {
 pub enum Request {
     /// Ask the user where `vvmux` is.
     Locate,
+    /// Open mobile device management on this computer.
+    MobileDevices,
     /// Put text on the clipboard.
     Copy(String),
     /// Let the pointer move the window.
@@ -329,6 +333,7 @@ impl Interface {
             }
             Action::NewTab => model.new_tab(),
             Action::Refresh => model.refresh(now),
+            Action::MobileDevices => return Some(Request::MobileDevices),
             Action::Locate => return Some(Request::Locate),
             Action::FocusFilter => {
                 self.sidebar_shown = true;
@@ -1155,7 +1160,19 @@ impl Interface {
             theme.muted,
             Action::Refresh,
         );
-        let mut top = middle - 20.0;
+        let mobile = Rect::new(row.x0, middle - 41.0, inner.x1, middle - 15.0);
+        if painter.hovers(mobile) {
+            painter.fill(mobile, RADIUS, theme.hover);
+        }
+        painter.label(
+            "Mobile devices…",
+            Style::plain(SMALL, theme.accent),
+            inner.x0 + 4.0,
+            middle - 28.0,
+            mobile.width() - 8.0,
+        );
+        painter.hit(mobile, Action::MobileDevices);
+        let mut top = middle - 48.0;
         let creating = model
             .creating
             .as_ref()

@@ -323,6 +323,23 @@ impl App {
             return;
         };
         match request {
+            Some(Request::MobileDevices) => {
+                std::thread::spawn(|| {
+                    let Ok(exe) = std::env::current_exe() else {
+                        return;
+                    };
+                    let Some(bin) = exe.parent() else { return };
+                    let script = if bin.ends_with("Contents/MacOS") {
+                        bin.join("../Resources/Mobile.command")
+                    } else {
+                        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("macos/Mobile.command")
+                    };
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .args(["-a", "Terminal"])
+                        .arg(script)
+                        .status();
+                });
+            }
             Some(Request::Locate) => {
                 if let Some(path) = platform::choose_program() {
                     self.state.vvmux = Some(path.clone());

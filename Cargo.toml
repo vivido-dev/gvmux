@@ -21,6 +21,7 @@ name = "gvmux"
 path = "src/main.rs"
 
 [dependencies]
+gvmux-core.workspace = true
 anyhow = "1"
 bytemuck = "1.25"
 home = "0.5"
@@ -139,4 +140,8 @@ similar_names = "allow"
 multiple_crate_versions = "allow"
 
 [workspace]
+members = ["crates/*"]
 resolver = "3"
+
+[workspace.dependencies]
+gvmux-core = { path = "crates/gvmux-core" }

@@ -6,8 +6,8 @@
 
 // Rust guideline compliant 2026-10-07
 
-pub mod chat;
-pub mod client;
+#[doc(inline)]
+pub use gvmux_core::{chat, client};
 pub mod model;
 pub mod state;
 pub mod ui;

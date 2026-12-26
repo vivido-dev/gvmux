@@ -1,0 +1,36 @@
+name: Gvmux
+options:
+  deploymentTarget:
+    iOS: '17.0'
+settings:
+  SWIFT_VERSION: '6.0'
+  GENERATE_INFOPLIST_FILE: YES
+targets:
+  Gvmux:
+    platform: iOS
+    type: application
+    sources: [Gvmux]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: dev.vivido.gvmux
+      INFOPLIST_KEY_CFBundleDisplayName: gvmux
+      INFOPLIST_KEY_NSCameraUsageDescription: Scan the pairing code on your computer.
+      INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to your paired vvmux host.
+      INFOPLIST_KEY_UILaunchScreen_Generation: YES
+      INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+      INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown
+  GvmuxTests:
+    platform: iOS
+    type: bundle.unit-test
+    sources:
+      - GvmuxTests
+      - path: ../shared/fixtures
+        buildPhase: resources
+    dependencies:
+      - target: Gvmux
+schemes:
+  Gvmux:
+    build:
+      targets:
+        Gvmux: all
+    test:
+      targets: [GvmuxTests]

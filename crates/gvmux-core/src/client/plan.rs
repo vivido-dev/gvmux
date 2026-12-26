@@ -37,9 +37,17 @@ pub enum Place {
 }
 
 /// An ordered list of steps.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Plan {
     steps: Vec<Value>,
+}
+
+impl fmt::Debug for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Plan")
+            .field("steps", &self.steps.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Plan {
@@ -53,7 +61,7 @@ impl Plan {
         }))
     }
 
-    fn step(mut self, step: Value) -> Self {
+    pub(super) fn step(mut self, step: Value) -> Self {
         self.steps.push(step);
         self
     }
@@ -138,6 +146,20 @@ impl Plan {
                     },
                 })),
         )
+    }
+
+    /// Bind a prompt to the conversation whose messages were displayed.
+    pub(super) fn guard_conversation(mut self, conversation: &super::wire::Conversation) -> Self {
+        for (field, value) in [("id", &conversation.id), ("path", &conversation.path)] {
+            if let Some(value) = value {
+                self.steps.insert(1, json!({
+                    "id": format!("conversation_{field}"), "method":"inspect",
+                    "pane_id": self.steps[1]["pane_id"],
+                    "assert":{"result_pointer":format!("/pane/agent/agent_session/{field}"), "result_equals":value}
+                }));
+            }
+        }
+        self
     }
 
     /// The document to hand to `run-plan`.
