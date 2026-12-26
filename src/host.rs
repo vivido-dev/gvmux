@@ -28,6 +28,10 @@ use crate::platform::{self, Pair};
 
 /// How long a terminal may take to stop before it is killed.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long quitting waits for a terminal to stop by itself.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(1);
+/// How often quitting looks whether the terminal has stopped.
+const QUIT_POLL: Duration = Duration::from_millis(5);
 
 /// Runs Vivido inside our window.
 pub struct Host {
@@ -117,15 +121,20 @@ impl Host {
             .map(|terminal| terminal.ticket)
     }
 
-    /// Start a terminal attached to a session.
+    /// Start a terminal attached to a session, on whatever computer the program runs.
     pub fn attach(
         &mut self,
         event_loop: &ActiveEventLoop,
         ticket: Ticket,
-        program: Program,
+        program: Option<Program>,
         session: String,
         instance: String,
     ) {
+        let Some(program) = program else {
+            // The model always waits for an answer.
+            self.messages.push(Message::TerminalClosed(ticket));
+            return;
+        };
         let launch = Launch {
             ticket,
             program,
@@ -168,16 +177,14 @@ impl Host {
         launch: &Launch,
     ) -> anyhow::Result<WindowId> {
         let window = self.window.as_ref().context("there is no window yet")?;
-        let path = launch
+        let (program, args) = launch
             .program
-            .path
-            .to_str()
-            .context("the program's path is not text")?;
+            .terminal(client::attach_arguments(&launch.session, &launch.instance))
+            .context("a program's path is not text")?;
         let mut options = WindowOptions::default();
-        options.terminal_options.set_command(&Command::WithArgs {
-            program: path.to_owned(),
-            args: client::attach_arguments(&launch.session, &launch.instance),
-        });
+        options
+            .terminal_options
+            .set_command(&Command::WithArgs { program, args });
         options.terminal_options.working_directory = home::home_dir();
         options.no_activate = true;
         let parent = window.window_handle()?.as_raw();
@@ -329,6 +336,15 @@ impl Host {
             .and_then(|terminal| self.processor.window(terminal.id))
         {
             let _ = window.signal_process_group(IpcSignalName::Hup);
+            // Vivido stops reading as it shuts down, and macOS holds back a process that still
+            // has something to write. Connections say goodbye, so let them finish first. The
+            // signal does nothing but tell whether the process is there.
+            let deadline = Instant::now() + QUIT_TIMEOUT;
+            while window.signal_process_group(IpcSignalName::Cont).is_ok()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(QUIT_POLL);
+            }
         }
         self.processor
             .handle_winit_event(event_loop, WinitEvent::LoopExiting);

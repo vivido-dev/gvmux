@@ -110,13 +110,12 @@ fn follow(
     if kinds.is_empty() {
         return Ok(Event::Lost);
     }
-    let mut command = program.command();
-    command.args(["msg", target, "subscribe", "--ready"]);
+    let mut arguments = vec!["msg", target, "subscribe", "--ready"];
     for kind in &kinds {
-        command.args(["--name", kind]);
+        arguments.extend(["--name", kind]);
     }
-    let mut child = command
-        .stdin(Stdio::null())
+    let mut child = program
+        .lasting_command(&arguments)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
@@ -159,9 +158,9 @@ fn follow(
 
 /// The wanted events this server knows. Asking for an unknown one would be refused outright.
 fn supported_events(program: &Program, target: &str, cancel: &Cancel) -> Vec<&'static str> {
-    let mut command = program.command();
-    command.args(["msg", target, "capabilities"]);
-    let Ok(finished) = process::run(command, None, CAPABILITIES_TIMEOUT, cancel) else {
+    let command = program.command(&["msg", target, "capabilities"]);
+    let timeout = program.allow(CAPABILITIES_TIMEOUT);
+    let Ok(finished) = process::run(command, None, timeout, cancel) else {
         return Vec::new();
     };
     let Ok(capabilities) = serde_json::from_slice::<Value>(&finished.stdout) else {

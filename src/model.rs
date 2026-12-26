@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::chat;
 use crate::client::exe::{Missing, Program};
 use crate::client::plan::{Failure, Place};
+use crate::client::ssh::{Computer, Disconnected, Remote};
 use crate::client::stream::Event;
 use crate::client::wire::{AgentStatus, Inventory, Layout, Pane, valid_session_name};
 use crate::client::{Error, Prompt};
@@ -31,16 +32,55 @@ const SETTLE: Duration = Duration::from_millis(50);
 /// Wait before replacing a lost event stream, doubling up to the maximum.
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(30);
-/// Most sessions followed through event streams at once. Each costs a process; the rest are read
-/// periodically.
+/// Most sessions of one computer followed through event streams at once. Each costs a process;
+/// the rest are read periodically.
 const MAX_STREAMS: usize = 16;
+/// The same for another computer. `sshd` allows ten commands at a time over a connection by
+/// default, and the short ones need room as well.
+const MAX_REMOTE_STREAMS: usize = 5;
 /// Longest attaching may take before the user is told that it is stuck.
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
+/// The same for another computer, where several connections are made first.
+const REMOTE_ATTACH_TIMEOUT: Duration = Duration::from_secs(25);
+/// Wait before connecting again to a computer that could not be reached, doubling up to the
+/// maximum. It may be asleep for hours.
+const FIRST_RECONNECT: Duration = Duration::from_secs(5);
+const MAX_RECONNECT: Duration = Duration::from_secs(60);
 /// How long a passing remark stays on screen.
 const REMARK_DURATION: Duration = Duration::from_secs(6);
 
 /// Matches an answer to the request it belongs to.
 pub type Ticket = u64;
+
+/// A session on one of the computers. Names repeat from one computer to the next.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Address {
+    /// The computer it runs on.
+    pub computer: Computer,
+    /// Its name there.
+    pub session: String,
+}
+
+impl Address {
+    /// The session `name` on `computer`.
+    pub fn new(computer: Computer, name: impl Into<String>) -> Self {
+        Self {
+            computer,
+            session: name.into(),
+        }
+    }
+}
+
+/// What the user is told about, such as “api” or “api” on build.
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "“{}”", self.session)?;
+        match self.computer.remote() {
+            Some(remote) => write!(f, " on {}", remote.label()),
+            None => Ok(()),
+        }
+    }
+}
 
 /// Work for the outside world.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,33 +89,39 @@ pub enum Effect {
     Locate {
         /// The request.
         ticket: Ticket,
-        /// The user's explicit choice, if any.
+        /// Where to look.
+        computer: Computer,
+        /// The user's explicit choice on this computer, if any.
         chosen: Option<PathBuf>,
     },
-    /// List every session.
-    Scan(Ticket),
+    /// Use this program for its computer from now on.
+    Use(Program),
+    /// Stop everything that has to do with a computer.
+    Forget(Computer),
+    /// List every session of a computer.
+    Scan(Ticket, Computer),
     /// Read one session.
     Read {
         /// The request.
         ticket: Ticket,
         /// The session.
-        session: String,
+        session: Address,
     },
     /// Follow one session's events.
     Watch {
         /// The request; repeated in every event.
         ticket: Ticket,
         /// The session.
-        session: String,
+        session: Address,
     },
     /// Stop following a session's events.
-    Unwatch(String),
+    Unwatch(Address),
     /// Show a place to everyone attached to a session.
     Go {
         /// The request.
         ticket: Ticket,
         /// The session.
-        session: String,
+        session: Address,
         /// The server the user saw.
         instance: String,
         /// The tree the user saw.
@@ -88,7 +134,7 @@ pub enum Effect {
         /// The request.
         ticket: Ticket,
         /// The session.
-        session: String,
+        session: Address,
         /// The server the user saw.
         instance: String,
     },
@@ -97,14 +143,14 @@ pub enum Effect {
         /// The request.
         ticket: Ticket,
         /// The session.
-        session: String,
+        session: Address,
     },
     /// Start a terminal attached to a session.
     Attach {
         /// The request; repeated in everything the terminal reports.
         ticket: Ticket,
         /// The session.
-        session: String,
+        session: Address,
         /// The only server the terminal may attach to.
         instance: String,
     },
@@ -129,6 +175,8 @@ pub enum Effect {
     Send {
         /// The request.
         ticket: Ticket,
+        /// The agent's computer.
+        computer: Computer,
         /// The prompt and its destination.
         prompt: Prompt,
     },
@@ -144,15 +192,15 @@ pub enum Message {
     /// Answers [`Effect::Scan`].
     Scanned(Ticket, Result<Inventory, Error>),
     /// Answers [`Effect::Read`].
-    Read(Ticket, String, Result<Layout, Error>),
+    Read(Ticket, Address, Result<Layout, Error>),
     /// Something happened in a session followed through [`Effect::Watch`].
-    Stream(Ticket, String, Event),
+    Stream(Ticket, Address, Event),
     /// Answers [`Effect::Go`].
     Went(Ticket, Result<(), Error>),
     /// Answers [`Effect::NewTab`].
     TabOpened(Ticket, Result<(), Error>),
     /// Answers [`Effect::Create`].
-    Created(Ticket, String, Result<(), Error>),
+    Created(Ticket, Address, Result<(), Error>),
     /// The terminal has taken over its screen, which it does only once the server accepted it.
     TerminalReady(Ticket),
     /// The terminal is gone.
@@ -163,7 +211,7 @@ pub enum Message {
     Sent(Ticket, Result<(), Error>),
 }
 
-/// The state of the selected `vvmux` program.
+/// The state of a computer's `vvmux` program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selection {
     /// Looking for one.
@@ -172,6 +220,70 @@ pub enum Selection {
     Ready(Program),
     /// None can be used.
     Missing(Missing),
+}
+
+/// A computer whose sessions are listed.
+#[derive(Clone, Debug)]
+pub struct Machine {
+    /// Which one.
+    pub computer: Computer,
+    /// Its program.
+    pub selection: Selection,
+    /// Why the last scan failed; a failed one says nothing about which sessions exist.
+    pub scan_error: Option<String>,
+    /// Whether any scan has succeeded yet.
+    pub scanned: bool,
+    /// Whether the connection failed after it had worked. It is being tried again.
+    pub lost: bool,
+    /// Whether its sessions are listed.
+    pub expanded: bool,
+    /// The user's explicit choice of a program on this computer.
+    chosen: Option<PathBuf>,
+    client_vvmx: Option<u16>,
+    locating: Option<Ticket>,
+    scanning: Option<Ticket>,
+    scan_again: bool,
+    /// When to scan next, or to connect again.
+    due: Instant,
+    reconnect: Duration,
+}
+
+impl Machine {
+    fn new(computer: Computer, chosen: Option<PathBuf>, now: Instant) -> Self {
+        Self {
+            computer,
+            selection: Selection::Searching,
+            scan_error: None,
+            scanned: false,
+            lost: false,
+            expanded: true,
+            chosen,
+            client_vvmx: None,
+            locating: None,
+            scanning: None,
+            scan_again: false,
+            due: now,
+            reconnect: FIRST_RECONNECT,
+        }
+    }
+
+    /// Whether its sessions can be used now.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        matches!(self.selection, Selection::Ready(_)) && !self.lost
+    }
+
+    /// Whether another attempt to connect is worthwhile without the user doing something first.
+    fn may_reconnect(&self) -> bool {
+        matches!(&self.selection, Selection::Missing(Missing::Disconnected(failure)) if !failure.needs_user)
+    }
+
+    /// The time until the next attempt to connect, which grows with each.
+    fn back_off(&mut self) -> Duration {
+        let wait = self.reconnect;
+        self.reconnect = (wait * 2).min(MAX_RECONNECT);
+        wait
+    }
 }
 
 /// One session in the sidebar.
@@ -209,7 +321,7 @@ enum Stream {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Target {
     /// The session.
-    pub session: String,
+    pub session: Address,
     /// The server.
     pub instance: String,
     /// The tab that held the pane when the chat was opened.
@@ -245,7 +357,7 @@ pub enum Terminal {
 pub struct Journey {
     ticket: Ticket,
     /// The session.
-    pub session: String,
+    pub session: Address,
     /// Where in the session.
     pub place: Place,
     /// The server the user was looking at when choosing the place, if it had been read.
@@ -261,7 +373,7 @@ pub struct Journey {
 pub struct Seat {
     ticket: Ticket,
     /// The session.
-    pub session: String,
+    pub session: Address,
     /// The server.
     pub instance: String,
 }
@@ -316,30 +428,21 @@ impl Chat {
 /// Everything the app knows.
 #[derive(Debug)]
 pub struct Model {
-    /// The selected program.
-    pub selection: Selection,
-    /// Known sessions by name.
-    pub sessions: BTreeMap<String, Session>,
-    /// Whether the last scan succeeded; a failed one says nothing about which sessions exist.
-    pub scan_error: Option<String>,
-    /// Whether any scan has succeeded yet.
-    pub scanned: bool,
+    /// The computers, this one first and the others as the user added them.
+    pub machines: Vec<Machine>,
+    /// Known sessions.
+    pub sessions: BTreeMap<Address, Session>,
     /// The terminal.
     pub terminal: Terminal,
     /// The open chat, shown instead of the terminal.
     pub chat: Option<Chat>,
     /// The session being created.
-    pub creating: Option<String>,
+    pub creating: Option<Address>,
     /// The session most recently asked for, to offer again after losing it.
-    pub last_session: Option<String>,
+    pub last_session: Option<Address>,
     remark: Option<(String, Instant)>,
-    client_vvmx: Option<u16>,
-    locating: Option<Ticket>,
-    scanning: Option<Ticket>,
-    scan_again: bool,
-    scan_at: Instant,
     creation: Option<Ticket>,
-    navigation: Option<(Ticket, String)>,
+    navigation: Option<(Ticket, Address)>,
     /// Prompts without an outcome yet. They outlive the chat they were written in.
     sends: BTreeMap<Ticket, Target>,
     next_ticket: Ticket,
@@ -351,27 +454,20 @@ impl Model {
     #[must_use]
     pub fn new(chosen: Option<PathBuf>, now: Instant) -> Self {
         let mut model = Self {
-            selection: Selection::Searching,
+            machines: vec![Machine::new(Computer::This, chosen, now)],
             sessions: BTreeMap::new(),
-            scan_error: None,
-            scanned: false,
             terminal: Terminal::None(None),
             chat: None,
             creating: None,
             last_session: None,
             remark: None,
-            client_vvmx: None,
-            locating: None,
-            scanning: None,
-            scan_again: false,
-            scan_at: now,
             creation: None,
             navigation: None,
             sends: BTreeMap::new(),
             next_ticket: 1,
             effects: Vec::new(),
         };
-        model.locate(chosen);
+        model.locate(0);
         model
     }
 
@@ -398,35 +494,160 @@ impl Model {
 
     // ---- Actions ----
 
-    /// Look for the program again, at `chosen` if given.
-    pub fn locate(&mut self, chosen: Option<PathBuf>) {
+    /// Use the program at this path for the sessions of this computer.
+    pub fn choose(&mut self, program: PathBuf) {
+        self.machines[0].chosen = Some(program);
+        self.locate(0);
+    }
+
+    /// Look for a computer's program, connecting to it first if necessary.
+    fn locate(&mut self, index: usize) {
         let ticket = self.ticket();
-        self.locating = Some(ticket);
-        self.selection = Selection::Searching;
-        self.effects.push(Effect::Locate { ticket, chosen });
+        let machine = &mut self.machines[index];
+        machine.locating = Some(ticket);
+        machine.selection = Selection::Searching;
+        self.effects.push(Effect::Locate {
+            ticket,
+            computer: machine.computer.clone(),
+            chosen: machine.chosen.clone(),
+        });
+    }
+
+    /// List the sessions of another computer as well.
+    ///
+    /// Adding one that is listed already starts over with what is said about it now.
+    pub fn connect(&mut self, remote: Remote, now: Instant) {
+        let index = self.machines.iter().position(|machine| {
+            machine
+                .computer
+                .remote()
+                .is_some_and(|known| known.is_same_computer(&remote))
+        });
+        let machine = Machine::new(Computer::from(remote), None, now);
+        let index = if let Some(index) = index {
+            self.leave(index);
+            self.machines[index] = machine;
+            index
+        } else {
+            self.machines.push(machine);
+            self.machines.len() - 1
+        };
+        self.locate(index);
+    }
+
+    /// Stop listing the sessions of another computer. They keep running there.
+    pub fn disconnect(&mut self, computer: &Computer) {
+        if let Some(index) = self.index(computer).filter(|index| *index > 0) {
+            self.leave(index);
+            self.machines.remove(index);
+        }
+    }
+
+    /// Let go of everything on a computer.
+    fn leave(&mut self, index: usize) {
+        let computer = self.machines[index].computer.clone();
+        if (self.chat.as_ref()).is_some_and(|chat| chat.target.session.computer == computer) {
+            self.close_chat();
+        }
+        let is_open = |model: &Self| {
+            let session = model.open_session();
+            session.is_some_and(|session| session.computer == computer)
+        };
+        if is_open(self) {
+            // A trip there ends where it began, which may be on another computer.
+            self.cancel();
+        }
+        if is_open(self) {
+            self.detach();
+        }
+        // The other way around, the terminal in use during a trip may be on this computer.
+        if let Terminal::Preparing(journey) = &mut self.terminal
+            && (journey.previous.as_ref()).is_some_and(|seat| seat.session.computer == computer)
+        {
+            let journey = Journey {
+                previous: None,
+                ..journey.clone()
+            };
+            self.effects.push(Effect::CloseTerminal);
+            self.terminal = Terminal::Replacing(journey);
+        }
+        if (self.creating.as_ref()).is_some_and(|session| session.computer == computer) {
+            self.creation = None;
+            self.creating = None;
+        }
+        self.navigation
+            .take_if(|(_, session)| session.computer == computer);
+        self.last_session
+            .take_if(|session| session.computer == computer);
+        self.sessions
+            .retain(|session, _| session.computer != computer);
+        self.effects.push(Effect::Forget(computer));
+    }
+
+    /// Connect again now to a computer that cannot be used, whatever the reason was.
+    pub fn reconnect(&mut self, computer: &Computer, now: Instant) {
+        if let Some(index) = self.index(computer) {
+            self.look(index, now);
+        }
     }
 
     /// Look at everything again now.
     pub fn refresh(&mut self, now: Instant) {
-        if let Selection::Missing(_) = self.selection {
-            self.locate(None);
-            return;
+        for index in 0..self.machines.len() {
+            self.look(index, now);
         }
-        self.scan(now);
-        for session in self.sessions.values_mut() {
-            session.read_at = now;
+    }
+
+    /// Look again because the user came back, who may have changed anything meanwhile.
+    ///
+    /// A computer that refused the login is left alone: servers lock out who tries too often.
+    pub fn revisit(&mut self, now: Instant) {
+        for index in 0..self.machines.len() {
+            let refused = matches!(
+                &self.machines[index].selection,
+                Selection::Missing(Missing::Disconnected(failure)) if failure.needs_user
+            );
+            if !refused {
+                self.look(index, now);
+            }
+        }
+    }
+
+    fn look(&mut self, index: usize, now: Instant) {
+        match self.machines[index].selection {
+            Selection::Searching => {}
+            Selection::Missing(_) => {
+                self.machines[index].chosen = None;
+                self.locate(index);
+            }
+            Selection::Ready(_) => {
+                self.scan(index, now);
+                let computer = &self.machines[index].computer;
+                for (address, session) in &mut self.sessions {
+                    if address.computer == *computer {
+                        session.read_at = now;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Show or hide the sessions of a computer.
+    pub fn toggle_machine(&mut self, computer: &Computer) {
+        if let Some(index) = self.index(computer) {
+            self.machines[index].expanded = !self.machines[index].expanded;
         }
     }
 
     /// Show or hide a session's tabs. This never changes the session itself.
-    pub fn toggle(&mut self, name: &str) {
-        if let Some(session) = self.sessions.get_mut(name) {
+    pub fn toggle(&mut self, session: &Address) {
+        if let Some(session) = self.sessions.get_mut(session) {
             session.expanded = !session.expanded;
         }
     }
 
     /// Go to a place in a session, attaching if necessary.
-    pub fn open(&mut self, name: &str, place: Place) {
+    pub fn open(&mut self, name: &Address, place: Place) {
         self.close_chat();
         let Some(session) = self.sessions.get(name) else {
             return;
@@ -435,7 +656,7 @@ impl Model {
             .layout
             .as_ref()
             .map(|layout| layout.instance.clone());
-        self.last_session = Some(name.to_owned());
+        self.last_session = Some(name.clone());
         let previous = match &self.terminal {
             Terminal::Live(seat) => Some(seat.clone()),
             Terminal::Preparing(journey) => journey.previous.clone(),
@@ -446,7 +667,7 @@ impl Model {
                 self.effects.push(Effect::CloseTerminal);
                 self.terminal = Terminal::Replacing(Journey {
                     ticket,
-                    session: name.to_owned(),
+                    session: name.clone(),
                     place,
                     seen,
                     instance: None,
@@ -458,7 +679,7 @@ impl Model {
         let ticket = self.ticket();
         self.terminal = Terminal::Preparing(Journey {
             ticket,
-            session: name.to_owned(),
+            session: name.clone(),
             place,
             seen,
             instance: None,
@@ -466,7 +687,7 @@ impl Model {
         });
         self.effects.push(Effect::Read {
             ticket,
-            session: name.to_owned(),
+            session: name.clone(),
         });
     }
 
@@ -501,29 +722,30 @@ impl Model {
     /// # Errors
     ///
     /// Returns what is wrong with the name.
-    pub fn create(&mut self, name: &str) -> Result<(), String> {
+    pub fn create(&mut self, computer: &Computer, name: &str) -> Result<(), String> {
         if self.creation.is_some() {
             return Err("A session is already being created".into());
         }
         if !valid_session_name(name) {
             return Err("Use letters, digits, “.”, “-” and “_”, up to 64".into());
         }
-        if self.sessions.contains_key(name) {
-            return Err(format!("“{name}” is already running"));
+        let session = Address::new(computer.clone(), name);
+        if self.sessions.contains_key(&session) {
+            return Err(format!("{session} is already running"));
+        }
+        if !self.machine(computer).is_some_and(Machine::is_connected) {
+            return Err("There is no connection to the server".into());
         }
         let ticket = self.ticket();
         self.creation = Some(ticket);
-        self.creating = Some(name.to_owned());
-        self.effects.push(Effect::Create {
-            ticket,
-            session: name.to_owned(),
-        });
+        self.creating = Some(session.clone());
+        self.effects.push(Effect::Create { ticket, session });
         Ok(())
     }
 
     /// A name that is free, for the user to accept or change.
     #[must_use]
-    pub fn suggested_name(&self) -> String {
+    pub fn suggested_name(&self, computer: &Computer) -> String {
         // One more candidate than there are sessions, so at least one of them is free.
         (1..=self.sessions.len() + 1)
             .map(|number| {
@@ -533,7 +755,10 @@ impl Model {
                     format!("main-{number}")
                 }
             })
-            .find(|name| !self.sessions.contains_key(name))
+            .find(|name| {
+                let session = Address::new(computer.clone(), name.as_str());
+                !self.sessions.contains_key(&session)
+            })
             .unwrap_or_default()
     }
 
@@ -553,7 +778,7 @@ impl Model {
     }
 
     /// Show an agent's conversation. Nothing is attached and nobody's view moves.
-    pub fn open_chat(&mut self, session: &str, tab: u64, pane: u64) {
+    pub fn open_chat(&mut self, session: &Address, tab: u64, pane: u64) {
         let Some(instance) = self.sessions.get(session).and_then(|session| {
             session
                 .layout
@@ -563,16 +788,16 @@ impl Model {
             return;
         };
         let target = Target {
-            session: session.to_owned(),
+            session: session.clone(),
             instance,
             tab,
             pane,
         };
-        if self
-            .chat
-            .as_ref()
-            .is_some_and(|chat| chat.target.pane == pane && chat.target.instance == target.instance)
-        {
+        if self.chat.as_ref().is_some_and(|chat| {
+            chat.target.pane == pane
+                && chat.target.instance == target.instance
+                && chat.target.session == target.session
+        }) {
             return;
         }
         let ticket = self.ticket();
@@ -641,8 +866,9 @@ impl Model {
         self.sends.insert(ticket, chat.target.clone());
         self.effects.push(Effect::Send {
             ticket,
+            computer: chat.target.session.computer.clone(),
             prompt: Prompt {
-                session: chat.target.session.clone(),
+                session: chat.target.session.session.clone(),
                 instance: chat.target.instance.clone(),
                 pane: chat.target.pane,
                 kind,
@@ -654,9 +880,47 @@ impl Model {
 
     // ---- Questions ----
 
+    fn index(&self, computer: &Computer) -> Option<usize> {
+        self.machines
+            .iter()
+            .position(|machine| machine.computer == *computer)
+    }
+
+    /// What is known about a computer, or `None` if its sessions are not listed.
+    #[must_use]
+    pub fn machine(&self, computer: &Computer) -> Option<&Machine> {
+        self.machines
+            .iter()
+            .find(|machine| machine.computer == *computer)
+    }
+
+    /// The computer this app runs on.
+    #[must_use]
+    pub fn this_machine(&self) -> &Machine {
+        // It is there from the start and never removed.
+        &self.machines[0]
+    }
+
+    /// The other computers, in the order in which they were added.
+    pub fn remotes(&self) -> impl Iterator<Item = &Remote> {
+        self.machines
+            .iter()
+            .filter_map(|machine| machine.computer.remote())
+    }
+
+    /// The computer that a new session belongs on: the one in use.
+    #[must_use]
+    pub fn current_computer(&self) -> Computer {
+        self.open_session()
+            .or(self.last_session.as_ref())
+            .map(|session| session.computer.clone())
+            .filter(|computer| self.machine(computer).is_some_and(Machine::is_connected))
+            .unwrap_or_default()
+    }
+
     /// The session shown or being opened.
     #[must_use]
-    pub fn open_session(&self) -> Option<&str> {
+    pub fn open_session(&self) -> Option<&Address> {
         match &self.terminal {
             Terminal::None(_) => None,
             Terminal::Live(seat) => Some(&seat.session),
@@ -722,8 +986,9 @@ impl Model {
 
     /// Whether this program can talk to a session. `None` when the versions are not known.
     #[must_use]
-    pub fn is_compatible(&self, session: &Session) -> Option<bool> {
-        Some(self.client_vvmx? == session.vvmx?)
+    pub fn is_compatible(&self, address: &Address) -> Option<bool> {
+        let client = self.machine(&address.computer)?.client_vvmx?;
+        Some(client == self.sessions.get(address)?.vvmx?)
     }
 
     // ---- Time ----
@@ -736,10 +1001,7 @@ impl Model {
         if let Terminal::Attaching { journey, deadline } = &self.terminal
             && *deadline <= now
         {
-            let text = format!(
-                "“{}” did not accept the connection in time",
-                journey.session
-            );
+            let text = format!("{} did not accept the connection in time", journey.session);
             self.effects.push(Effect::CloseTerminal);
             self.terminal = Terminal::None(Some(text));
         }
@@ -750,26 +1012,42 @@ impl Model {
         if let Terminal::Attaching { deadline, .. } = &self.terminal {
             next = next.min(*deadline);
         }
-        if !matches!(self.selection, Selection::Ready(_)) {
-            return next;
+        for index in 0..self.machines.len() {
+            let machine = &self.machines[index];
+            let (ready, again) = (
+                matches!(machine.selection, Selection::Ready(_)),
+                machine.may_reconnect(),
+            );
+            if !ready && !again {
+                continue;
+            }
+            if machine.due <= now {
+                if ready {
+                    self.scan(index, now);
+                } else {
+                    self.locate(index);
+                    continue;
+                }
+            }
+            next = next.min(self.machines[index].due);
         }
-        if self.scan_at <= now {
-            self.scan(now);
-        }
-        next = next.min(self.scan_at);
         self.watch(now);
         let due = self
             .sessions
             .iter()
-            .filter(|(_, session)| session.reading.is_none() && self.is_readable(session))
-            .filter(|(_, session)| session.read_at <= now)
-            .map(|(name, _)| name.clone())
+            .filter(|(_, session)| session.reading.is_none() && session.read_at <= now)
+            .map(|(address, _)| address)
+            .filter(|address| self.is_readable(address))
+            .cloned()
             .collect::<Vec<_>>();
-        for name in due {
-            self.read(&name, now);
+        for address in due {
+            self.read(&address, now);
         }
-        for session in self.sessions.values() {
-            if session.reading.is_none() && self.is_readable(session) {
+        for (address, session) in &self.sessions {
+            if !self.is_readable(address) {
+                continue;
+            }
+            if session.reading.is_none() {
                 next = next.min(session.read_at);
             }
             if let Stream::Off { again_at } = session.stream
@@ -781,22 +1059,43 @@ impl Model {
         next
     }
 
-    fn is_readable(&self, session: &Session) -> bool {
-        session.responsive && self.is_compatible(session) != Some(false)
+    fn is_readable(&self, address: &Address) -> bool {
+        let connected = self
+            .machine(&address.computer)
+            .is_some_and(Machine::is_connected);
+        connected
+            && self
+                .sessions
+                .get(address)
+                .is_some_and(|session| session.responsive)
+            && self.is_compatible(address) != Some(false)
     }
 
-    fn scan(&mut self, now: Instant) {
-        self.scan_at = now + SCAN_INTERVAL;
-        if self.scanning.is_some() {
-            self.scan_again = true;
+    fn scan(&mut self, index: usize, now: Instant) {
+        let machine = &mut self.machines[index];
+        machine.due = now + SCAN_INTERVAL;
+        if machine.scanning.is_some() {
+            machine.scan_again = true;
             return;
         }
         let ticket = self.ticket();
-        self.scanning = Some(ticket);
-        self.effects.push(Effect::Scan(ticket));
+        let machine = &mut self.machines[index];
+        machine.scanning = Some(ticket);
+        self.effects
+            .push(Effect::Scan(ticket, machine.computer.clone()));
     }
 
-    fn read(&mut self, name: &str, now: Instant) {
+    /// Scan the computer of a session.
+    fn scan_around(&mut self, address: &Address, now: Instant) {
+        if let Some(index) = self.index(&address.computer) {
+            // A lost connection is tried again at its own pace.
+            if self.machines[index].is_connected() {
+                self.scan(index, now);
+            }
+        }
+    }
+
+    fn read(&mut self, name: &Address, now: Instant) {
         let interval = self.read_interval(name);
         let ticket = self.ticket();
         if let Some(session) = self.sessions.get_mut(name) {
@@ -804,12 +1103,12 @@ impl Model {
             session.read_at = now + interval;
             self.effects.push(Effect::Read {
                 ticket,
-                session: name.to_owned(),
+                session: name.clone(),
             });
         }
     }
 
-    fn read_interval(&self, name: &str) -> Duration {
+    fn read_interval(&self, name: &Address) -> Duration {
         let followed = self
             .sessions
             .get(name)
@@ -825,30 +1124,40 @@ impl Model {
 
     /// Start missing event streams, the open session's first.
     fn watch(&mut self, now: Instant) {
-        let running = self
-            .sessions
-            .values()
-            .filter(|session| !matches!(session.stream, Stream::Off { .. }))
-            .count();
-        let open = self.open_session().map(str::to_owned);
+        let mut running = BTreeMap::<&Computer, usize>::new();
+        for (address, session) in &self.sessions {
+            if !matches!(session.stream, Stream::Off { .. }) {
+                *running.entry(&address.computer).or_default() += 1;
+            }
+        }
+        let open = self.open_session();
         let mut waiting = self
             .sessions
             .iter()
-            .filter(|(_, session)| self.is_readable(session))
             .filter(|(_, session)| {
                 matches!(session.stream, Stream::Off { again_at } if again_at <= now)
             })
-            .map(|(name, _)| name.clone())
+            .map(|(address, _)| address)
+            .filter(|address| self.is_readable(address))
             .collect::<Vec<_>>();
-        waiting.sort_by_key(|name| Some(name) != open.as_ref());
-        waiting.truncate(MAX_STREAMS.saturating_sub(running));
-        for name in waiting {
+        waiting.sort_by_key(|address| Some(*address) != open);
+        waiting.retain(|address| {
+            let running = running.entry(&address.computer).or_default();
+            let most = match address.computer {
+                Computer::This => MAX_STREAMS,
+                Computer::Remote(_) => MAX_REMOTE_STREAMS,
+            };
+            let starts = *running < most;
+            *running += usize::from(starts);
+            starts
+        });
+        for address in waiting.into_iter().cloned().collect::<Vec<_>>() {
             let ticket = self.ticket();
-            if let Some(session) = self.sessions.get_mut(&name) {
+            if let Some(session) = self.sessions.get_mut(&address) {
                 session.stream = Stream::Starting(ticket);
                 self.effects.push(Effect::Watch {
                     ticket,
-                    session: name,
+                    session: address,
                 });
             }
         }
@@ -881,43 +1190,65 @@ impl Model {
     }
 
     fn located(&mut self, ticket: Ticket, result: Result<Program, Missing>, now: Instant) {
-        if self.locating != Some(ticket) {
+        let index = (self.machines.iter()).position(|machine| machine.locating == Some(ticket));
+        let Some(index) = index else {
             return;
-        }
-        self.locating = None;
+        };
+        let machine = &mut self.machines[index];
+        machine.locating = None;
         match result {
             Ok(program) => {
-                self.selection = Selection::Ready(program);
+                machine.selection = Selection::Ready(program.clone());
+                machine.lost = false;
                 // A different program may see different sessions, so nothing carries over.
-                self.scanning = None;
-                self.client_vvmx = None;
-                self.scan(now);
+                machine.scanning = None;
+                machine.client_vvmx = None;
+                self.effects.push(Effect::Use(program));
+                self.scan(index, now);
             }
-            Err(missing) => self.selection = Selection::Missing(missing),
+            Err(missing) => {
+                machine.selection = Selection::Missing(missing);
+                machine.due = now + machine.back_off();
+            }
         }
     }
 
     fn scanned(&mut self, ticket: Ticket, result: Result<Inventory, Error>, now: Instant) {
-        if self.scanning != Some(ticket) {
+        let index = (self.machines.iter()).position(|machine| machine.scanning == Some(ticket));
+        let Some(index) = index else {
             return;
-        }
-        self.scanning = None;
-        if std::mem::take(&mut self.scan_again) {
-            self.scan(now);
-        }
+        };
+        let machine = &mut self.machines[index];
+        machine.scanning = None;
+        let again = std::mem::take(&mut machine.scan_again);
+        let computer = machine.computer.clone();
         let inventory = match result {
             Ok(inventory) => inventory,
+            Err(Error::Disconnected(failure)) => return self.lost(index, failure, now),
             Err(error) => {
-                self.scan_error = Some(error.to_string());
+                machine.scan_error = Some(error.to_string());
+                if again {
+                    self.scan(index, now);
+                }
                 return;
             }
         };
-        self.scan_error = None;
-        self.scanned = true;
-        self.client_vvmx = inventory.client_vvmx;
+        machine.scan_error = None;
+        machine.scanned = true;
+        machine.client_vvmx = inventory.client_vvmx;
+        machine.reconnect = FIRST_RECONNECT;
+        let returned = std::mem::take(&mut machine.lost);
+        if again {
+            self.scan(index, now);
+        }
 
-        let mut known = std::mem::take(&mut self.sessions);
+        let mut known = self
+            .sessions
+            .extract_if(.., |address, _| address.computer == computer)
+            .map(|(address, session)| (address.session, session))
+            .collect::<BTreeMap<_, _>>();
         for listed in inventory.sessions {
+            let address = Address::new(computer.clone(), listed.name.as_str());
             let session = known
                 .remove(&listed.name)
                 // One without an identity was just created here and is being listed first now.
@@ -926,9 +1257,17 @@ impl Model {
                 session.nonce = listed.nonce;
                 session.vvmx = listed.vvmx;
                 session.responsive = listed.responsive;
+                if returned {
+                    // Whatever happened meanwhile was missed.
+                    session.read_at = now;
+                    session.retry = FIRST_RETRY;
+                    if let Stream::Off { again_at } = &mut session.stream {
+                        *again_at = now;
+                    }
+                }
                 session
             } else {
-                self.effects.push(Effect::Unwatch(listed.name.clone()));
+                self.effects.push(Effect::Unwatch(address.clone()));
                 Session {
                     nonce: listed.nonce,
                     vvmx: listed.vvmx,
@@ -942,17 +1281,40 @@ impl Model {
                     retry: FIRST_RETRY,
                 }
             };
-            self.sessions.insert(listed.name, session);
+            self.sessions.insert(address, session);
         }
         for name in known.into_keys() {
-            self.effects.push(Effect::Unwatch(name));
+            let address = Address::new(computer.clone(), name);
+            self.effects.push(Effect::Unwatch(address));
+        }
+    }
+
+    /// The connection to a computer failed. What was known stays listed, and may be out of date.
+    fn lost(&mut self, index: usize, failure: Disconnected, now: Instant) {
+        let machine = &mut self.machines[index];
+        machine.scan_error = Some(failure.reason.clone());
+        machine.due = now + machine.back_off();
+        machine.lost = true;
+        if failure.needs_user {
+            // Only the user can help, for example after the host key changed.
+            machine.selection = Selection::Missing(Missing::Disconnected(failure));
+        }
+        let computer = machine.computer.clone();
+        for (address, session) in &mut self.sessions {
+            if address.computer == computer {
+                session.stale = true;
+                // A read that still waits for the connection must not hold up the next one.
+                session.reading = None;
+                session.stream = Stream::Off { again_at: now };
+                self.effects.push(Effect::Unwatch(address.clone()));
+            }
         }
     }
 
     fn was_read(
         &mut self,
         ticket: Ticket,
-        name: &str,
+        name: &Address,
         result: Result<Layout, Error>,
         now: Instant,
     ) {
@@ -1067,15 +1429,19 @@ impl Model {
             session: journey.session.clone(),
             instance,
         });
+        let timeout = match journey.session.computer {
+            Computer::This => ATTACH_TIMEOUT,
+            Computer::Remote(_) => REMOTE_ATTACH_TIMEOUT,
+        };
         self.terminal = Terminal::Attaching {
             journey,
-            deadline: now + ATTACH_TIMEOUT,
+            deadline: now + timeout,
         };
     }
 
     /// End a trip that failed, keeping a terminal that is still good.
     fn give_up(&mut self, journey: &Journey, reason: &str, now: Instant) {
-        self.scan(now);
+        self.scan_around(&journey.session, now);
         if let Some(seat) = &journey.previous {
             self.terminal = Terminal::Live(seat.clone());
             self.say(reason, now);
@@ -1119,9 +1485,14 @@ impl Model {
                 }
             }
             Terminal::Live(seat) if seat.ticket == ticket => {
-                let text = format!("Detached from “{}”", seat.session);
-                self.terminal = Terminal::None(Some(text));
-                self.scan(now);
+                let session = seat.session.clone();
+                let lost = (self.machine(&session.computer)).is_some_and(|machine| machine.lost);
+                self.terminal = Terminal::None(Some(if lost {
+                    format!("The connection was lost. {session} keeps running")
+                } else {
+                    format!("Detached from {session}")
+                }));
+                self.scan_around(&session, now);
             }
             Terminal::Preparing(journey)
                 if journey
@@ -1137,23 +1508,26 @@ impl Model {
             Terminal::Attaching { journey, .. } | Terminal::Settling(journey)
                 if journey.ticket == ticket =>
             {
-                let text = format!(
-                    "“{}” did not accept the connection. It may have been replaced, or be shown \
-                     by a terminal attached to a single pane",
-                    journey.session
-                );
-                self.terminal = Terminal::None(Some(text));
-                self.scan(now);
+                let session = journey.session.clone();
+                let connection = match session.computer {
+                    Computer::This => "",
+                    Computer::Remote(_) => "The network may have failed. ",
+                };
+                self.terminal = Terminal::None(Some(format!(
+                    "{session} did not accept the connection. {connection}It may have been \
+                     replaced, or be shown by a terminal attached to a single pane"
+                )));
+                self.scan_around(&session, now);
             }
             _ => {}
         }
     }
 
-    fn streamed(&mut self, ticket: Ticket, name: &str, event: Event, now: Instant) {
+    fn streamed(&mut self, ticket: Ticket, name: &Address, event: Event, now: Instant) {
         let chat_is_here = self
             .chat
             .as_ref()
-            .is_some_and(|chat| chat.target.session == name);
+            .is_some_and(|chat| chat.target.session == *name);
         let Some(session) = self.sessions.get_mut(name) else {
             return;
         };
@@ -1178,8 +1552,8 @@ impl Model {
                     again_at: now + session.retry,
                 };
                 session.retry = (session.retry * 2).min(MAX_RETRY);
-                self.effects.push(Effect::Unwatch(name.to_owned()));
-                self.scan(now);
+                self.effects.push(Effect::Unwatch(name.clone()));
+                self.scan_around(name, now);
             }
         }
     }
@@ -1224,23 +1598,27 @@ impl Model {
         }
     }
 
-    fn created(&mut self, ticket: Ticket, name: &str, result: Result<(), Error>, now: Instant) {
+    fn created(&mut self, ticket: Ticket, name: &Address, result: Result<(), Error>, now: Instant) {
         if self.creation != Some(ticket) {
             return;
         }
         self.creation = None;
         self.creating = None;
+        let Some(index) = self.index(&name.computer) else {
+            return;
+        };
         // A scan already under way may have looked before the session existed.
-        self.scanning = None;
-        self.scan_again = false;
-        self.scan(now);
+        self.machines[index].scanning = None;
+        self.machines[index].scan_again = false;
+        self.scan_around(name, now);
         match result {
             Ok(()) => {
                 // The next scan will list it. Until then this stands in, so that it can be opened
                 // right away; the trip verifies the server before attaching to it.
-                self.sessions.entry(name.to_owned()).or_insert(Session {
+                let vvmx = self.machines[index].client_vvmx;
+                self.sessions.entry(name.clone()).or_insert(Session {
                     nonce: String::new(),
-                    vvmx: self.client_vvmx,
+                    vvmx,
                     responsive: true,
                     layout: None,
                     stale: false,
@@ -1254,10 +1632,9 @@ impl Model {
                 });
                 self.open(name, Place::Current);
             }
-            Err(error) if error.is_uncertain() => self.say(
-                format!("{error}. “{name}” may still appear in the list"),
-                now,
-            ),
+            Err(error) if error.is_uncertain() => {
+                self.say(format!("{error}. {name} may still appear in the list"), now);
+            }
             Err(error) => self.say(error.to_string(), now),
         }
     }
@@ -1286,7 +1663,7 @@ impl Model {
             chat.problem = problem;
             self.effects.push(Effect::CheckChat);
         } else if let Some(problem) = problem {
-            self.say(format!("Prompt to “{}”: {problem}", target.session), now);
+            self.say(format!("Prompt to {}: {problem}", target.session), now);
         }
     }
 }

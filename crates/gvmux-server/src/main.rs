@@ -7,7 +7,7 @@ mod devices;
 
 use anyhow::{Context, Result, ensure};
 use axum_server::tls_rustls::RustlsConfig;
-use gvmux_core::client::{exe, process::Cancel};
+use gvmux_core::client::{exe, process::Cancel, ssh::Computer};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::sync::Semaphore;
 
@@ -34,7 +34,7 @@ fn main() -> Result<()> {
                 addr.is_ipv4() && !addr.ip().is_unspecified() && addr.port() != 0,
                 "Choose a specific IPv4 address and port"
             );
-            let program = exe::locate(None, &Cancel::default())
+            let program = exe::locate(&Computer::This, None, &Cancel::default())
                 .map_err(|_| anyhow::anyhow!("Install vvmux 0.5.7 or later on PATH"))?;
             let host = Host {
                 dir,

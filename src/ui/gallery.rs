@@ -84,6 +84,15 @@ fn gallery() {
         picture(&format!("closed-{tone}"), &mut naming, &model);
         picture(&format!("terminal-{tone}"), &mut ui(), &sample::model());
 
+        let mut model = sample::networked();
+        model.toggle(&sample::here("api"));
+        let mut servers = ui();
+        servers.pointer = Some(Point::new(120.0, 255.0));
+        picture(&format!("servers-{tone}"), &mut servers, &model);
+        let mut adding = ui();
+        adding.act(Action::NameServer, &mut model, Instant::now());
+        picture(&format!("connect-{tone}"), &mut adding, &model);
+
         let mut model = sample::model();
         sample::chatting(&mut model, AgentStatus::Idle, view.clone());
         let mut chat = ui();

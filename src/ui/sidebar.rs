@@ -3,25 +3,40 @@
 // Rust guideline compliant 2026-10-07
 
 use crate::chat;
+use crate::client::exe::Missing;
 use crate::client::plan::Place;
+use crate::client::ssh::Computer;
 use crate::client::wire::{AgentStatus, Pane, Tab};
-use crate::model::{Model, Session};
+use crate::model::{Address, Machine, Model, Selection, Session};
 
 /// Identifies a row while the list around it changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Key {
-    /// The session.
-    pub session: String,
-    /// The tab or pane, or `None` for the session itself.
-    pub place: Option<Place>,
+pub enum Key {
+    /// A computer.
+    Computer(Computer),
+    /// A session.
+    Session(Address),
+    /// A tab or pane of a session.
+    Place(Address, Place),
+}
+
+impl Key {
+    /// The session that the row belongs to, unless it stands for a computer.
+    #[must_use]
+    pub fn session(&self) -> Option<&Address> {
+        match self {
+            Self::Computer(_) => None,
+            Self::Session(session) | Self::Place(session, _) => Some(session),
+        }
+    }
 }
 
 /// One row of the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
-    /// The session the row belongs to.
-    pub session: String,
-    /// Where activating the row goes, or `None` when it cannot go anywhere.
+    /// What identifies it.
+    pub key: Key,
+    /// Where activating the row goes in its session, or `None` when it cannot go anywhere.
     pub place: Option<Place>,
     /// What the row stands for.
     pub level: Level,
@@ -41,22 +56,16 @@ pub struct Row {
     pub stale: bool,
 }
 
-impl Row {
-    /// What identifies this row.
-    #[must_use]
-    pub fn key(&self) -> Key {
-        Key {
-            session: self.session.clone(),
-            place: self
-                .place
-                .filter(|_| !matches!(self.level, Level::Session { .. })),
-        }
-    }
-}
-
 /// What a row stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
+    /// A computer. These are listed only when there are several.
+    Computer {
+        /// Whether its sessions are shown.
+        expanded: bool,
+        /// Whether they can be used.
+        connected: bool,
+    },
     /// A session.
     Session {
         /// Whether the rows below it are shown, or `None` when there are none.
@@ -81,31 +90,147 @@ pub struct AgentMark {
     pub readable: bool,
 }
 
-/// List the sessions, tabs and panes that match `filter`.
+/// List the computers, sessions, tabs and panes that match `filter`.
 ///
 /// A match shows the rows above it too, because a pane means little without its session.
 #[must_use]
 pub fn rows(model: &Model, filter: &str) -> Vec<Row> {
     let filter = filter.trim().to_lowercase();
+    let several = model.machines.len() > 1;
     let mut rows = Vec::new();
-    for (name, session) in &model.sessions {
-        let whole = filter.is_empty() || name.to_lowercase().contains(&filter);
-        let below = tab_rows(model, name, session, if whole { "" } else { &filter });
+    for machine in &model.machines {
+        let label = computer_label(&machine.computer);
+        let whole = several && label.to_lowercase().contains(&filter);
+        let below = session_rows(model, machine, if whole { "" } else { &filter });
+        if !several {
+            return below;
+        }
+        if !whole && below.is_empty() {
+            continue;
+        }
+        let expanded = machine.expanded || !filter.is_empty();
+        let connected = machine.is_connected();
+        let open = model.open_session();
+        rows.push(Row {
+            key: Key::Computer(machine.computer.clone()),
+            place: None,
+            level: Level::Computer {
+                expanded,
+                connected,
+            },
+            number: None,
+            label,
+            detail: machine_detail(model, machine, expanded),
+            agent: None,
+            // The sessions say it themselves while they are in view.
+            waiting: if expanded {
+                0
+            } else {
+                below.iter().map(|row| row.waiting).sum()
+            },
+            current: !expanded && open.is_some_and(|open| open.computer == machine.computer),
+            stale: !connected,
+        });
+        if expanded {
+            rows.extend(below);
+        }
+    }
+    rows
+}
+
+/// What to call a computer.
+#[must_use]
+pub fn computer_label(computer: &Computer) -> String {
+    match computer.remote() {
+        Some(remote) => remote.label(),
+        None if cfg!(target_os = "macos") => "This Mac".to_owned(),
+        None => "This computer".to_owned(),
+    }
+}
+
+fn machine_detail(model: &Model, machine: &Machine, expanded: bool) -> String {
+    if machine.lost {
+        return "reconnecting…".to_owned();
+    }
+    let text = match &machine.selection {
+        Selection::Searching if machine.computer == Computer::This => "…",
+        Selection::Searching => "connecting…",
+        Selection::Missing(missing) => match missing {
+            Missing::Disconnected(_) => "not connected",
+            Missing::NotFound => "no vvmux",
+            Missing::TooOld { .. } => "old vvmux",
+            Missing::Unusable(_) => "broken vvmux",
+            Missing::NoShell => "not supported",
+        },
+        Selection::Ready(_) if !machine.scanned => "…",
+        Selection::Ready(_) => {
+            let sessions = model.sessions.keys();
+            let count = sessions
+                .filter(|session| session.computer == machine.computer)
+                .count();
+            return match count {
+                0 => "no sessions".to_owned(),
+                _ if expanded => String::new(),
+                1 => "1 session".to_owned(),
+                count => format!("{count} sessions"),
+            };
+        }
+    };
+    text.to_owned()
+}
+
+/// What is wrong with another computer and what to do about it, if anything is.
+#[must_use]
+pub fn trouble(machine: &Machine) -> Option<String> {
+    let label = machine.computer.remote()?.label();
+    let Selection::Missing(missing) = &machine.selection else {
+        let error = machine.scan_error.as_ref()?;
+        return Some(if machine.lost {
+            format!("{error}. Trying again…")
+        } else {
+            format!("The list of {label} may be out of date. {error}")
+        });
+    };
+    Some(match missing {
+        Missing::Disconnected(failure) if failure.needs_user => {
+            format!("{failure}. Then click the server to try again")
+        }
+        Missing::Disconnected(failure) => format!("{failure}. Trying again…"),
+        Missing::NotFound => format!(
+            "{label} has no vvmux where gvmux looks. Install it, or add its path after the address"
+        ),
+        Missing::TooOld { version, .. } => format!(
+            "{label} has vvmux {version}, which is too old. Update it, or add the path of \
+             another one after the address"
+        ),
+        Missing::Unusable(path) => format!("{} on {label} is no working vvmux", path.display()),
+        Missing::NoShell => format!("{label} runs no shell that gvmux can use"),
+    })
+}
+
+/// The sessions of a computer with everything below them.
+fn session_rows(model: &Model, machine: &Machine, filter: &str) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let sessions = model.sessions.iter();
+    for (address, session) in sessions.filter(|(address, _)| address.computer == machine.computer) {
+        let name = &address.session;
+        let whole = filter.is_empty() || name.to_lowercase().contains(filter);
+        let below = tab_rows(model, address, session, if whole { "" } else { filter });
         if !whole && below.is_empty() {
             continue;
         }
         let expanded = session.expanded || !filter.is_empty();
-        let open = model.open_session() == Some(name);
-        let usable = session.responsive && model.is_compatible(session) != Some(false);
+        let open = model.open_session() == Some(address);
+        let usable = session.responsive && model.is_compatible(address) != Some(false);
         rows.push(Row {
-            session: name.clone(),
+            key: Key::Session(address.clone()),
             place: usable.then_some(Place::Current),
             level: Level::Session {
                 expanded: (!below.is_empty()).then_some(expanded),
             },
             number: None,
             label: name.clone(),
-            detail: session_detail(model, session),
+            detail: session_detail(model, address, session),
             agent: None,
             waiting: session.layout.as_ref().map_or(0, |layout| {
                 layout
@@ -126,8 +251,8 @@ pub fn rows(model: &Model, filter: &str) -> Vec<Row> {
     rows
 }
 
-fn session_detail(model: &Model, session: &Session) -> String {
-    if model.is_compatible(session) == Some(false) {
+fn session_detail(model: &Model, address: &Address, session: &Session) -> String {
+    if model.is_compatible(address) == Some(false) {
         return session.vvmx.map_or_else(
             || "another version".to_owned(),
             |version| format!("needs vvmux for protocol {version}"),
@@ -146,11 +271,11 @@ fn session_detail(model: &Model, session: &Session) -> String {
     }
 }
 
-fn tab_rows(model: &Model, name: &str, session: &Session, filter: &str) -> Vec<Row> {
+fn tab_rows(model: &Model, address: &Address, session: &Session, filter: &str) -> Vec<Row> {
     let Some(layout) = &session.layout else {
         return Vec::new();
     };
-    let open = model.open_session() == Some(name);
+    let open = model.open_session() == Some(address);
     let mut rows = Vec::new();
     for (index, tab) in layout.tabs.iter().enumerate() {
         let several = tab.panes.len() > 1;
@@ -161,12 +286,16 @@ fn tab_rows(model: &Model, name: &str, session: &Session, filter: &str) -> Vec<R
             .panes
             .iter()
             .filter(|_| several)
-            .map(|pane| Row {
-                session: name.to_owned(),
-                place: Some(Place::Pane {
+            .map(|pane| {
+                let place = Place::Pane {
                     tab: tab.id,
                     pane: pane.id,
-                }),
+                };
+                (pane, place)
+            })
+            .map(|(pane, place)| Row {
+                key: Key::Place(address.clone(), place),
+                place: Some(place),
                 level: Level::Pane,
                 number: None,
                 label: pane_label(pane),
@@ -186,7 +315,7 @@ fn tab_rows(model: &Model, name: &str, session: &Session, filter: &str) -> Vec<R
             continue;
         }
         rows.push(Row {
-            session: name.to_owned(),
+            key: Key::Place(address.clone(), Place::Tab(tab.id)),
             place: Some(Place::Tab(tab.id)),
             level: Level::Tab,
             number: Some(index + 1),
@@ -311,7 +440,7 @@ mod tests {
         rows.iter()
             .map(|row| {
                 let depth = match row.level {
-                    Level::Session { .. } => 0,
+                    Level::Computer { .. } | Level::Session { .. } => 0,
                     Level::Tab => 1,
                     Level::Pane => 2,
                 };
@@ -370,14 +499,62 @@ mod tests {
     #[test]
     fn folding_moves_the_marker_to_the_session() {
         let mut model = sample::model();
-        model.toggle("api");
+        model.toggle(&sample::here("api"));
         let rows = rows(&model, "");
-        assert_eq!(rows[1].session, "docs");
+        assert_eq!(rows[1].key, Key::Session(sample::here("docs")));
         assert!(rows[0].current);
         assert_eq!(
             rows[0].waiting, 1,
             "a folded session still says that someone waits"
         );
+    }
+
+    #[test]
+    fn servers_are_listed_with_their_own_sessions() {
+        let mut model = sample::networked();
+        assert_eq!(
+            outline(&rows(&model, "")),
+            [
+                "This Mac | ".replace("This Mac", &computer_label(&Computer::This)),
+                "api | 3 tabs".into(),
+                "  editor | vim · api".into(),
+                "  review | ".into(),
+                "    reviewer | Run the migration?".into(),
+                "    cargo · api | ".into(),
+                "  api | ".into(),
+                "docs | 1 tab".into(),
+                "  Codex | site".into(),
+                "old | needs vvmux for protocol 23".into(),
+                "stuck | not answering".into(),
+                "me@build:2222 | ".into(),
+                "api | 1 tab".into(),
+                "  *Codex | site".into(),
+                "attic | old vvmux".into(),
+            ]
+        );
+        // The name of a server leads to everything on it, and other words only to matches.
+        assert_eq!(
+            outline(&rows(&model, "build")),
+            ["me@build:2222 | ", "api | 1 tab", "  *Codex | site"]
+        );
+        assert_eq!(rows(&model, "review").len(), 5);
+
+        for computer in model
+            .machines
+            .iter()
+            .map(|machine| machine.computer.clone())
+            .collect::<Vec<_>>()
+        {
+            model.toggle_machine(&computer);
+        }
+        let folded = rows(&model, "");
+        assert_eq!(
+            outline(&folded)[1..],
+            ["*me@build:2222 | 1 session", "attic | old vvmux"]
+        );
+        assert_eq!(folded[0].waiting, 1, "somebody waits on this computer");
+        assert!(trouble(&model.machines[1]).is_none());
+        assert!(trouble(&model.machines[2]).unwrap().contains("0.5.4"));
     }
 
     #[test]

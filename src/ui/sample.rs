@@ -9,8 +9,24 @@ use std::time::Instant;
 use crate::chat::{self, Body, Item, Outcome, Tool};
 use crate::client::exe::{Missing, Program};
 use crate::client::plan::Place;
+use crate::client::ssh::{Computer, Remote};
 use crate::client::wire::{Agent, AgentStatus, Inventory, Layout, Listed, Pane, Tab};
-use crate::model::{Effect, Message, Model};
+use crate::model::{Address, Effect, Message, Model};
+
+/// A session on this computer.
+pub fn here(name: &str) -> Address {
+    Address::new(Computer::This, name)
+}
+
+fn program(computer: Computer) -> Program {
+    Program {
+        computer,
+        path: "/usr/local/bin/vvmux".into(),
+        version: "0.5.7".into(),
+        vvssh: None,
+        environment: BTreeMap::new(),
+    }
+}
 
 fn running(id: u64, program: &str, directory: &str) -> Pane {
     Pane {
@@ -91,25 +107,25 @@ pub fn starting() -> Model {
 
 /// A model with a program, and these sessions as the only ones.
 fn listed(sessions: Vec<Listed>) -> Model {
-    let now = Instant::now();
     let mut model = starting();
-    let program = Program {
-        path: "/usr/local/bin/vvmux".into(),
-        version: "0.5.7".into(),
-        environment: BTreeMap::new(),
-    };
+    list(&mut model, sessions);
+    model
+}
+
+/// Answer the search for a program and the first scan.
+fn list(model: &mut Model, sessions: Vec<Listed>) {
+    let now = Instant::now();
     let mut sessions = Some(sessions);
-    let mut program = Some(program);
     while let Some(effect) = model
         .take_effects()
         .into_iter()
-        .find(|effect| matches!(effect, Effect::Locate { .. } | Effect::Scan(_)))
+        .find(|effect| matches!(effect, Effect::Locate { .. } | Effect::Scan(..)))
     {
         match effect {
-            Effect::Locate { ticket, .. } => {
-                model.handle(Message::Located(ticket, Ok(program.take().unwrap())), now);
-            }
-            Effect::Scan(ticket) => {
+            Effect::Locate {
+                ticket, computer, ..
+            } => model.handle(Message::Located(ticket, Ok(program(computer))), now),
+            Effect::Scan(ticket, _) => {
                 let inventory = Inventory {
                     client_vvmx: Some(31),
                     sessions: sessions.take().unwrap(),
@@ -119,7 +135,15 @@ fn listed(sessions: Vec<Listed>) -> Model {
             _ => {}
         }
     }
-    model
+}
+
+fn listing(name: &str, vvmx: u16, responsive: bool) -> Listed {
+    Listed {
+        name: name.into(),
+        nonce: name.into(),
+        vvmx: Some(vvmx),
+        responsive,
+    }
 }
 
 /// A model that found only a program it cannot use.
@@ -144,42 +168,63 @@ pub fn empty() -> Model {
 
 /// A model with several sessions and none of them open.
 pub fn closed() -> Model {
-    let session = |name: &str, vvmx, responsive| Listed {
-        name: name.into(),
-        nonce: name.into(),
-        vvmx: Some(vvmx),
-        responsive,
-    };
     let mut model = listed(vec![
-        session("api", 31, true),
-        session("docs", 31, true),
-        session("old", 23, true),
-        session("stuck", 31, false),
+        listing("api", 31, true),
+        listing("docs", 31, true),
+        listing("old", 23, true),
+        listing("stuck", 31, false),
     ]);
     for (name, layout) in layouts() {
-        model.handle(Message::Read(0, name.into(), Ok(layout)), Instant::now());
+        model.handle(Message::Read(0, here(name), Ok(layout)), Instant::now());
     }
+    model
+}
+
+/// The same with two servers. One has a session with a name and numbers that are used here as
+/// well, which is open, and the other one has no usable program.
+pub fn networked() -> Model {
+    let now = Instant::now();
+    let mut model = closed();
+    let remote = |text: &str| text.parse::<Remote>().unwrap();
+    model.connect(remote("vvssh -p 2222 me@build"), now);
+    list(&mut model, vec![listing("api", 31, true)]);
+    model.connect(remote("attic"), now);
+    for effect in model.take_effects() {
+        if let Effect::Locate { ticket, .. } = effect {
+            let missing = Missing::TooOld {
+                path: "/usr/local/bin/vvmux".into(),
+                version: "0.5.4".into(),
+            };
+            model.handle(Message::Located(ticket, Err(missing)), now);
+        }
+    }
+    let there = Address::new(remote("-p 2222 me@build").into(), "api");
+    let [_, (_, layout)] = layouts();
+    open(&mut model, &there, &layout);
     model
 }
 
 /// A model with a terminal open on the session `api`.
 pub fn model() -> Model {
-    let now = Instant::now();
     let mut model = closed();
-    model.open("api", Place::Current);
+    let [(_, layout), _] = layouts();
+    open(&mut model, &here("api"), &layout);
+    model
+}
+
+/// Open a session as far as a terminal that can be used.
+fn open(model: &mut Model, session: &Address, layout: &Layout) {
+    let now = Instant::now();
+    model.open(session, Place::Current);
     loop {
         let effects = model.take_effects();
         if effects.is_empty() {
-            return model;
+            return;
         }
         for effect in effects {
             match effect {
                 Effect::Read { ticket, session } => {
-                    let (_, layout) = layouts()
-                        .into_iter()
-                        .find(|(name, _)| *name == session)
-                        .unwrap();
-                    model.handle(Message::Read(ticket, session, Ok(layout)), now);
+                    model.handle(Message::Read(ticket, session, Ok(layout.clone())), now);
                 }
                 Effect::Attach { ticket, .. } => {
                     model.handle(Message::TerminalReady(ticket), now);
@@ -192,7 +237,7 @@ pub fn model() -> Model {
 
 /// Open the chat of the agent in `docs`, showing `view`.
 pub fn chatting(model: &mut Model, status: AgentStatus, view: chat::View) {
-    model.open_chat("docs", 1, 1);
+    model.open_chat(&here("docs"), 1, 1);
     for effect in model.take_effects() {
         if let Effect::OpenChat { ticket, .. } = effect {
             let update = chat::Update {

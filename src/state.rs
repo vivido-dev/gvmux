@@ -1,6 +1,6 @@
 //! What the app remembers between runs.
 //!
-//! Only the shape of the window and names the user can see anyway. Conversations, prompts and
+//! Only the shape of the window, addresses the user entered, and names they can see anyway. Conversations, prompts and
 //! anything that identifies an agent's session never get here.
 
 // Rust guideline compliant 2026-10-07
@@ -19,8 +19,12 @@ const MAX_FILE_BYTES: u64 = 64 * 1024;
 pub struct State {
     /// The `vvmux` program the user chose, if they ever had to.
     pub vvmux: Option<PathBuf>,
+    /// How to reach the other computers, as the user would type it into a terminal.
+    pub servers: Vec<String>,
     /// The session that was open last.
     pub last_session: Option<String>,
+    /// The one of `servers` that it was on, if it was not on this computer.
+    pub last_server: Option<String>,
     /// The sidebar's width in logical pixels.
     pub sidebar_width: Option<f64>,
     /// Whether the sidebar was hidden.
@@ -123,7 +127,9 @@ mod tests {
         let path = directory.path().join("new/state.toml");
         let state = State {
             vvmux: Some("/opt/vvmux".into()),
+            servers: vec!["vvssh -p 2222 me@build".into()],
             last_session: Some("api".into()),
+            last_server: Some("vvssh -p 2222 me@build".into()),
             sidebar_width: Some(300.0),
             sidebar_hidden: true,
             window: Some(DISPLAY),

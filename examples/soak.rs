@@ -6,6 +6,15 @@
 //! ```sh
 //! cargo run --release --example soak -- 100
 //! ```
+//!
+//! With a server, every other switch goes to a session there that has the same name and numbers.
+//! Its `vvmux` has to be one that keeps to a private world as well, such as a script that sets
+//! the directories and then runs the real one. The world has to be empty, because vvmux restores a
+//! session with the tabs it had.
+//!
+//! ```sh
+//! cargo run --release --example soak -- 20 "vvssh -p 2222 me@server /tmp/world/vvmux"
+//! ```
 
 // Rust guideline compliant 2026-10-07
 
@@ -28,8 +37,11 @@ mod macos {
 
     use anyhow::{Context, bail, ensure};
     use gvmux::app;
+    use gvmux::client::exe::{self, Program};
     use gvmux::client::plan::Place;
-    use gvmux::model::{Model, Terminal};
+    use gvmux::client::process::Cancel;
+    use gvmux::client::ssh::{Computer, Remote};
+    use gvmux::model::{Address, Model, Session, Terminal};
     use gvmux::ui::Action;
     use serde_json::Value;
 
@@ -42,6 +54,8 @@ mod macos {
     const CREATED: &str = "main";
     /// Tabs renamed from outside to see how soon the window knows.
     const RENAMES: usize = 20;
+    /// Longest the app may take to end, with a terminal still open.
+    const MAX_QUIT: Duration = Duration::from_millis(1_500);
     /// Longest a change may take from the command that made it to the model of the window.
     const MAX_NOTICE: Duration = Duration::from_millis(200);
     /// Longest one switch may take.
@@ -55,10 +69,18 @@ mod macos {
     struct World {
         root: PathBuf,
         vvmux: PathBuf,
+        /// The program on the server, if there is one.
+        server: Option<Program>,
+        /// The sessions to switch between.
+        goals: [Address; 2],
+    }
+
+    fn here(session: &str) -> Address {
+        Address::new(Computer::This, session)
     }
 
     impl World {
-        fn new() -> anyhow::Result<Self> {
+        fn new(server: Option<Remote>) -> anyhow::Result<Self> {
             let vvmux = std::env::var_os("GVMUX_TEST_VVMUX").map_or_else(
                 || Path::new(env!("CARGO_MANIFEST_DIR")).join("../vvmux/target/debug/vvmux"),
                 PathBuf::from,
@@ -66,6 +88,18 @@ mod macos {
             let vvmux = vvmux
                 .canonicalize()
                 .context("build vvmux first, or set GVMUX_TEST_VVMUX")?;
+            let servers = server.iter().map(Remote::to_string).collect();
+            let goals = match &server {
+                Some(remote) => [
+                    here(SESSIONS[0]),
+                    Address::new(remote.clone().into(), SESSIONS[0]),
+                ],
+                None => SESSIONS.map(here),
+            };
+            let server = server
+                .map(|remote| exe::locate(&remote.into(), None, &Cancel::default()))
+                .transpose()
+                .map_err(|missing| anyhow::anyhow!("the server cannot be used: {missing:?}"))?;
             // Socket paths have to stay short.
             let root = PathBuf::from(format!("/tmp/gvsoak-{}", std::process::id()));
             for name in ["run", "state", "config", "home"] {
@@ -76,10 +110,32 @@ mod macos {
             // Another version may be installed, and it would be found first.
             let state = gvmux::state::State {
                 vvmux: Some(vvmux.clone()),
+                servers,
                 ..gvmux::state::State::default()
             };
             gvmux::state::save(&root.join("state/gvmux/state.toml"), &state)?;
-            Ok(Self { root, vvmux })
+            Ok(Self {
+                root,
+                vvmux,
+                server,
+                goals,
+            })
+        }
+
+        /// Run a command on the computer of a session.
+        fn run_at(&self, session: &Address, arguments: &[&str]) -> anyhow::Result<Vec<u8>> {
+            let Some(server) =
+                (self.server.as_ref()).filter(|program| program.computer == session.computer)
+            else {
+                return self.run(arguments);
+            };
+            let output = server.command(arguments).stdin(Stdio::null()).output()?;
+            ensure!(
+                output.status.success(),
+                "vvmux {arguments:?} there: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(output.stdout)
         }
 
         /// Make this process and all of its children live in the world.
@@ -90,7 +146,6 @@ mod macos {
         unsafe fn enter(&self) {
             // SAFETY: the caller guarantees that no other thread uses the environment.
             unsafe {
-                gvmux::client::exe::prepare_environment();
                 for (name, directory) in [
                     ("XDG_RUNTIME_DIR", "run"),
                     ("XDG_STATE_HOME", "state"),
@@ -116,8 +171,9 @@ mod macos {
             Ok(output.stdout)
         }
 
-        fn clients(&self, session: &str) -> anyhow::Result<usize> {
-            let reply = self.run(&["msg", &format!("--target={session}"), "list-clients"])?;
+        fn clients(&self, session: &Address) -> anyhow::Result<usize> {
+            let target = format!("--target={}", session.session);
+            let reply = self.run_at(session, &["msg", &target, "list-clients"])?;
             let reply: Value = serde_json::from_slice(&reply)?;
             let clients = reply
                 .pointer("/clients")
@@ -130,6 +186,12 @@ mod macos {
 
     impl Drop for World {
         fn drop(&mut self) {
+            if self.server.is_some() {
+                let target = format!("--target={}", self.goals[1].session);
+                if let Err(error) = self.run_at(&self.goals[1], &["kill-session", &target]) {
+                    eprintln!("a session may still be running on the server: {error:#}");
+                }
+            }
             for session in sessions().chain([CREATED.to_owned()]) {
                 if let Err(error) = self.run(&["kill-session", &format!("--target={session}")]) {
                     eprintln!("the server of {session} may still be running: {error:#}");
@@ -171,7 +233,7 @@ mod macos {
                 .spawn()?;
             let peer = Self(child);
             let deadline = Instant::now() + SWITCH_TIMEOUT;
-            while world.clients(SESSIONS[0])? != 1 {
+            while world.clients(&here(SESSIONS[0]))? != 1 {
                 ensure!(
                     Instant::now() < deadline,
                     "the other terminal did not attach"
@@ -225,6 +287,8 @@ mod macos {
         notices: Vec<Duration>,
         /// The last thing the window told its user.
         remark: Option<String>,
+        /// When the pilot let go of the window.
+        ended: Option<Instant>,
         problem: Option<String>,
     }
 
@@ -232,17 +296,32 @@ mod macos {
         let switches = std::env::args()
             .nth(1)
             .map_or(Ok(100), |count| count.parse::<usize>())?;
-        let world = World::new()?;
+        let server = std::env::args()
+            .nth(2)
+            .map(|text| text.parse::<Remote>())
+            .transpose()?;
         // SAFETY: nothing has started a thread yet.
+        unsafe { exe::prepare_environment() };
+        let world = World::new(server)?;
+        // SAFETY: the threads that looked for the server's program have ended with it.
         unsafe { world.enter() };
         for session in sessions().skip(SESSIONS.len()) {
             world.run(&["new", "-d", &format!("--session={session}")])?;
         }
-        for session in SESSIONS {
-            world.run(&["new", "-d", &format!("--session={session}")])?;
-            let target = format!("--target={session}");
-            world.run(&["msg", &target, "new-tab"])?;
-            world.run(&["msg", &target, "split", "vertical"])?;
+        let mut prepared = SESSIONS.map(here).to_vec();
+        prepared.extend(
+            world
+                .goals
+                .iter()
+                .filter(|goal| !SESSIONS.map(here).contains(goal))
+                .cloned(),
+        );
+        for session in &prepared {
+            let name = &session.session;
+            world.run_at(session, &["new", "-d", &format!("--session={name}")])?;
+            let target = format!("--target={name}");
+            world.run_at(session, &["msg", &target, "new-tab"])?;
+            world.run_at(session, &["msg", &target, "split", "vertical"])?;
         }
 
         let world = Rc::new(world);
@@ -250,6 +329,7 @@ mod macos {
 
         let report = Rc::new(RefCell::new(Report::default()));
         app::run_piloted(pilot(switches, Rc::clone(&world), Rc::clone(&report)))?;
+        let quitting = report.borrow().ended.map(|ended| ended.elapsed());
 
         let report = report.borrow();
         if let Some(problem) = &report.problem {
@@ -270,6 +350,10 @@ mod macos {
             summary(&report.notices)
         );
         println!("longest pause of the window: {:?}", report.pause);
+        if let Some(quitting) = quitting {
+            println!("time to quit: {quitting:?}");
+            ensure!(quitting <= MAX_QUIT, "quitting takes too long");
+        }
         println!("open descriptors: {first} after warming up, {last} at the end");
         // A client that just left may be counted until the server has noticed.
         std::thread::sleep(Duration::from_millis(500));
@@ -279,7 +363,7 @@ mod macos {
             .filter(|line| !line.contains(&own))
             .collect::<Vec<_>>();
         ensure!(left.is_empty(), "processes left behind: {left:#?}");
-        for (session, expected) in SESSIONS.into_iter().zip([1, 0]) {
+        for (session, expected) in world.goals.iter().zip([1, 0]) {
             let clients = world.clients(session)?;
             ensure!(
                 clients == expected,
@@ -293,8 +377,9 @@ mod macos {
                 report.pause <= MAX_PAUSE,
                 "the window stood still for too long"
             );
+            let slack = if world.server.is_some() { 2 } else { 1 };
             ensure!(
-                percentile(&report.notices, 95) <= MAX_NOTICE,
+                percentile(&report.notices, 95) <= MAX_NOTICE * slack,
                 "changes are noticed too late"
             );
         }
@@ -313,19 +398,23 @@ mod macos {
 
     impl Start {
         fn advance(self, model: &Model, world: &World) -> (Self, Vec<Action>) {
-            let listed = |name: &str| {
+            let listed = |name: &Address| {
                 model
                     .sessions
                     .get(name)
-                    .is_some_and(|session| session.layout.is_some())
+                    .is_some_and(|session: &Session| session.layout.is_some())
             };
             match self {
-                Self::Listing if sessions().all(|name| model.sessions.contains_key(&name)) => (
-                    Self::Creating,
-                    vec![Action::NameSession, Action::CreateSession],
-                ),
+                Self::Listing
+                    if sessions().all(|name| model.sessions.contains_key(&here(&name))) =>
+                {
+                    (
+                        Self::Creating,
+                        vec![Action::NameSession, Action::CreateSession],
+                    )
+                }
                 Self::Creating
-                    if model.open_session() == Some(CREATED)
+                    if model.open_session() == Some(&here(CREATED))
                         && model.typing_terminal().is_some() =>
                 {
                     (Self::Detaching, vec![Action::Detach])
@@ -333,8 +422,10 @@ mod macos {
                 // The session has to outlive its only terminal.
                 Self::Detaching
                     if matches!(model.terminal, Terminal::None(_))
-                        && world.clients(CREATED).is_ok_and(|clients| clients == 0)
-                        && SESSIONS.into_iter().chain([CREATED]).all(listed) =>
+                        && world
+                            .clients(&here(CREATED))
+                            .is_ok_and(|clients| clients == 0)
+                        && world.goals.iter().chain([&here(CREATED)]).all(listed) =>
                 {
                     (Self::Done, Vec::new())
                 }
@@ -362,7 +453,7 @@ mod macos {
     /// Alternate between the sessions, asking for another place each time. Then rename tabs from
     /// outside.
     fn pilot(switches: usize, world: Rc<World>, report: Rc<RefCell<Report>>) -> app::Pilot {
-        let mut goal: Option<(String, Place, Instant)> = None;
+        let mut goal: Option<(Address, Place, Instant)> = None;
         let mut start = Start::Listing;
         let mut rename: Option<(String, Instant)> = None;
         let started = Instant::now();
@@ -409,12 +500,15 @@ mod macos {
             }
             if report.times.len() == switches {
                 if report.notices.len() == RENAMES {
+                    report.ended = Some(Instant::now());
                     return None;
                 }
                 let name = format!("name-{}", report.notices.len());
-                let target = format!("--target={}", SESSIONS[report.notices.len() % 2]);
+                let session = &world.goals[report.notices.len() % 2];
+                let target = format!("--target={}", session.session);
                 rename = Some((name.clone(), Instant::now()));
-                if let Err(error) = world.run(&["msg", &target, "rename-tab", "--name", &name]) {
+                let renaming = ["msg", &target, "rename-tab", "--name", &name];
+                if let Err(error) = world.run_at(session, &renaming) {
                     return fail(&mut report, error.to_string());
                 }
                 return Some(Vec::new());
@@ -440,7 +534,7 @@ mod macos {
                 }
             }
             let turn = report.times.len();
-            let session = SESSIONS[turn % 2].to_owned();
+            let session = world.goals[turn % 2].clone();
             let layout = model.sessions[&session].layout.as_ref()?;
             let panes = layout
                 .tabs
@@ -472,7 +566,7 @@ mod macos {
             .any(|tab| tab.name.as_deref() == Some(name))
     }
 
-    fn has_arrived(model: &Model, session: &str, place: Place) -> bool {
+    fn has_arrived(model: &Model, session: &Address, place: Place) -> bool {
         if model.typing_terminal().is_none() || model.open_session() != Some(session) {
             return false;
         }

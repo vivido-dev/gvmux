@@ -27,8 +27,9 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState};
 use winit::window::{CursorIcon, Theme as SystemTheme, Window, WindowId};
 
+use crate::client::ssh::{Computer, Remote};
 use crate::host::{self, Host};
-use crate::model::{Effect, Message, Model, Selection};
+use crate::model::{Address, Effect, Message, Model};
 use crate::platform;
 use crate::redraw::{self, Redraw};
 use crate::state::{self, Bounds, State};
@@ -124,7 +125,19 @@ impl App {
         });
         let now = Instant::now();
         let mut model = Model::new(state.vvmux.clone(), now);
-        model.last_session.clone_from(&state.last_session);
+        for server in &state.servers {
+            match server.parse::<Remote>() {
+                Ok(remote) => model.connect(remote, now),
+                Err(error) => eprintln!("gvmux: a server in the state file is ignored: {error}"),
+            }
+        }
+        model.last_session = state.last_session.as_ref().and_then(|session| {
+            let computer = match &state.last_server {
+                Some(server) => server.parse::<Remote>().ok()?.into(),
+                None => Computer::This,
+            };
+            Some(Address::new(computer, session.as_str()))
+        });
         let mut interface = Interface::new();
         interface.sidebar_shown = !state.sidebar_hidden;
         if let Some(width) = state.sidebar_width.filter(|width| width.is_finite()) {
@@ -237,23 +250,15 @@ impl App {
         let Some(worker) = &mut self.worker else {
             return;
         };
-        let program = match &self.model.selection {
-            Selection::Ready(program) => Some(program),
-            _ => None,
-        };
-        if program.is_some() {
-            worker.select(program);
-        }
         match worker.run(effect) {
             Some(Effect::Attach {
                 ticket,
                 session,
                 instance,
             }) => {
-                if let Some(program) = program.cloned() {
-                    self.host
-                        .attach(event_loop, ticket, program, session, instance);
-                }
+                let program = worker.program(&session.computer).cloned();
+                self.host
+                    .attach(event_loop, ticket, program, session.session, instance);
             }
             Some(Effect::CloseTerminal) => self.host.close_terminal(),
             Some(Effect::FocusTerminal) => self.interface.terminal_ready(),
@@ -284,10 +289,15 @@ impl App {
             canvas.ime = ime;
             canvas.window.set_ime_allowed(ime);
         }
-        let title = self
-            .model
-            .open_session()
-            .map_or_else(|| "gvmux".to_owned(), |name| format!("{name} — gvmux"));
+        let title = self.model.open_session().map_or_else(
+            || "gvmux".to_owned(),
+            |address| match address.computer.remote() {
+                Some(remote) => {
+                    format!("{} on {} — gvmux", address.session, remote.label())
+                }
+                None => format!("{} — gvmux", address.session),
+            },
+        );
         if canvas.title != title {
             canvas.window.set_title(&title);
             canvas.title = title;
@@ -344,9 +354,10 @@ impl App {
                 if let Some(path) = platform::choose_program() {
                     self.state.vvmux = Some(path.clone());
                     self.save();
-                    self.model.locate(Some(path));
+                    self.model.choose(path);
                 }
             }
+            Some(Request::Remember) => self.save(),
             Some(Request::Copy(text)) => platform::set_clipboard(&text),
             Some(Request::MoveWindow) => {
                 let _ = canvas.window.drag_window();
@@ -359,7 +370,12 @@ impl App {
     }
 
     fn save(&mut self) {
-        self.state.last_session.clone_from(&self.model.last_session);
+        self.state.servers = self.model.remotes().map(Remote::to_string).collect();
+        let last = self.model.last_session.as_ref();
+        self.state.last_session = last.map(|address| address.session.clone());
+        self.state.last_server = last
+            .and_then(|address| address.computer.remote())
+            .map(Remote::to_string);
         self.state.sidebar_width = Some(self.interface.sidebar_width);
         self.state.sidebar_hidden = !self.interface.sidebar_shown;
         if let Some(canvas) = &self.canvas
@@ -471,7 +487,7 @@ impl App {
             // the keyboard, this window passes it on.
             WindowEvent::Focused(true) => {
                 self.keyboard_in_terminal = None;
-                self.model.refresh(Instant::now());
+                self.model.revisit(Instant::now());
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::CursorMoved { position, .. } => {

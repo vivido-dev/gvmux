@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -19,10 +19,11 @@ use gvmux::chat::{Absent, Body, Follower, Update, View};
 use gvmux::client::exe::{self, Program};
 use gvmux::client::plan::{Failure, Place};
 use gvmux::client::process::Cancel;
+use gvmux::client::ssh::{Computer, Remote};
 use gvmux::client::stream::{self, Event};
 use gvmux::client::wire::{AgentStatus, Layout};
 use gvmux::client::{self, Error, Prompt};
-use gvmux::model::{Effect, Message, Model, Readiness, Target};
+use gvmux::model::{Address, Effect, Message, Model, Readiness, Target};
 use gvmux::worker::{Post, Worker};
 
 /// Longest any single condition may take on a loaded machine.
@@ -56,7 +57,7 @@ impl World {
         )
         .unwrap();
 
-        let mut program = exe::locate(Some(&vvmux()), &Cancel::default()).unwrap();
+        let mut program = exe::locate(&Computer::This, Some(&vvmux()), &Cancel::default()).unwrap();
         program.environment = BTreeMap::from(
             [
                 ("XDG_RUNTIME_DIR", root.join("run")),
@@ -74,8 +75,59 @@ impl World {
         self.directory.path().canonicalize().unwrap()
     }
 
+    /// Reach this world as if it were another computer.
+    ///
+    /// The `ssh` behind it runs commands right here, but like the real one it hands them to a
+    /// shell as text and leaves them alone when its connection breaks. A file breaks it.
+    fn as_server(&self) -> Remote {
+        let root = self.root();
+        let variables = self
+            .program
+            .environment
+            .iter()
+            .map(|(name, value)| {
+                format!(
+                    "export {}='{}'\n",
+                    name.to_str().unwrap(),
+                    value.to_str().unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        let script = format!(
+            "#!/bin/sh\nfor line; do :; done\n\
+             if [ -e '{root}/down' ]; then\n\
+               echo 'ssh: connect to host build port 22: Operation timed out' >&2; exit 255\nfi\n\
+             {variables}exec 3<&0\n/bin/sh -c \"$line\" <&3 3<&- &\nchild=$!\nexec 3<&-\n\
+             while kill -0 $child 2>/dev/null; do\n\
+               if [ -e '{root}/down' ]; then\n\
+                 kill $child; echo 'client_loop: send disconnect: Broken pipe' >&2; exit 255\n\
+               fi\n  sleep 0.02\ndone\nwait $child\n",
+            root = root.display()
+        );
+        let ssh = root.join("ssh");
+        fs::write(&ssh, script).unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+        // Its name tells the commands of this server from all others in a list of processes.
+        let program = root.join("vvmux");
+        std::os::unix::fs::symlink(&self.program.path, &program).unwrap();
+        format!("vvssh build {}", program.display())
+            .parse::<Remote>()
+            .unwrap()
+            .with_ssh(ssh)
+    }
+
+    fn set_connected(&self, connected: bool) {
+        let down = self.root().join("down");
+        if connected {
+            fs::remove_file(down).unwrap();
+        } else {
+            fs::write(down, "").unwrap();
+        }
+    }
+
     fn vvmux(&self, arguments: &[&str]) -> Output {
-        self.program.command().args(arguments).output().unwrap()
+        self.program.command(arguments).output().unwrap()
     }
 
     fn msg(&self, session: &str, arguments: &[&str]) {
@@ -383,6 +435,10 @@ fn says(update: &Update, text: &str) -> bool {
     })
 }
 
+fn here(name: &str) -> Address {
+    Address::new(Computer::This, name)
+}
+
 /// The whole app except for its window.
 struct Desk {
     model: Model,
@@ -412,10 +468,14 @@ impl Desk {
             self.model.tick(now);
             for effect in self.model.take_effects() {
                 // The program of the test comes with an environment that no search would find.
-                if let Effect::Locate { ticket, .. } = effect {
+                if let Effect::Locate {
+                    ticket,
+                    computer: Computer::This,
+                    ..
+                } = effect
+                {
                     let found = Message::Located(ticket, Ok(self.program.clone()));
                     self.model.handle(found, now);
-                    self.worker.select(Some(&self.program));
                 } else if let Some(Effect::ClearDraft(target)) = self.worker.run(effect) {
                     self.cleared.push(target);
                 }
@@ -466,7 +526,7 @@ fn the_app_talks_to_the_agent_on_screen() {
     let mut desk = Desk::new(&world);
     let tab = desk.until("both agents in the list", |model| {
         let agents = ["api", "docs"].map(|name| {
-            let layout = model.sessions.get(name)?.layout.as_ref()?;
+            let layout = model.sessions.get(&here(name))?.layout.as_ref()?;
             let tab = &layout.tabs[0];
             tab.panes[0].agent.as_ref().map(|_| tab.id)
         });
@@ -475,20 +535,20 @@ fn the_app_talks_to_the_agent_on_screen() {
         Some(api)
     });
 
-    desk.model.open_chat("api", tab, 1);
+    desk.model.open_chat(&here("api"), tab, 1);
     desk.until_chat_says("I am api", Readiness::Ready);
     desk.model.send("for api");
     desk.until_chat_says("for api", Readiness::Working);
     assert_eq!(desk.cleared.len(), 1);
-    assert_eq!(desk.cleared[0].session, "api");
+    assert_eq!(desk.cleared[0].session, here("api"));
 
     // The other agent has the same tab and pane numbers.
-    desk.model.open_chat("docs", tab, 1);
+    desk.model.open_chat(&here("docs"), tab, 1);
     desk.until_chat_says("I am docs", Readiness::Ready);
     assert!(!fs::read_to_string(&docs.log).unwrap().contains("for api"));
     desk.model.send("for docs");
     desk.until_chat_says("for docs", Readiness::Working);
-    assert_eq!(desk.cleared[1].session, "docs");
+    assert_eq!(desk.cleared[1].session, here("docs"));
     assert!(!fs::read_to_string(&api.log).unwrap().contains("for docs"));
 
     // Nothing can be sent while a question is open, and nothing is.
@@ -502,6 +562,330 @@ fn the_app_talks_to_the_agent_on_screen() {
     desk.until("nothing", |_| Some(()));
     assert_eq!(fs::read_to_string(&docs.log).unwrap(), before);
     assert_eq!(desk.cleared.len(), 2);
+}
+
+#[test]
+fn a_server_with_the_same_names_is_used_lost_and_found_without_touching_this_computer() {
+    let (near, far) = (World::new(), World::new());
+    let agents = [&near, &far].map(|world| {
+        install_provider(world);
+        start_agent(world, "api")
+    });
+    // The numbers are equal as well, so that only the computer tells the two apart.
+    fs::write(
+        &agents[1].log,
+        fs::read_to_string(&agents[1].log)
+            .unwrap()
+            .replace("I am api", "I am far away"),
+    )
+    .unwrap();
+    let mut desk = Desk::new(&near);
+    let remote = far.as_server();
+    let there = Address::new(Computer::from(remote.clone()), "api");
+    desk.model.connect(remote, Instant::now());
+    let instance = |model: &Model, session: &Address| {
+        let layout = model.sessions.get(session)?.layout.as_ref()?;
+        layout.tabs[0].panes[0].agent.as_ref()?;
+        Some(layout.instance.clone())
+    };
+    let seen = desk.until("both agents in the list", |model| {
+        Some([instance(model, &here("api"))?, instance(model, &there)?])
+    });
+    assert_eq!(seen, agents.each_ref().map(|agent| agent.instance.clone()));
+
+    // A new session and a chat, over there only.
+    desk.model.create(&there.computer, "new").unwrap();
+    let new = Address::new(there.computer.clone(), "new");
+    desk.until("the new session", |model| {
+        let session = model.sessions.get(&new)?;
+        session.layout.is_some().then_some(())
+    });
+    let names = |world: &World| {
+        let inventory = client::inventory(&world.program, &Cancel::default()).unwrap();
+        inventory.sessions.len()
+    };
+    assert_eq!((names(&near), names(&far)), (1, 2));
+    desk.model.cancel();
+    desk.model.open_chat(&there, 1, 1);
+    desk.until_chat_says("I am far away", Readiness::Ready);
+    desk.model.send("it's for you, not $HOME");
+    desk.until_chat_says("it's for you, not $HOME", Readiness::Working);
+    assert_eq!(desk.cleared.len(), 1);
+    assert_eq!(desk.cleared[0].session, there);
+    assert!(
+        !fs::read_to_string(&agents[0].log)
+            .unwrap()
+            .contains("for you")
+    );
+
+    // The connection breaks. This computer goes on, and what was known stays in view.
+    let place = far.root().display().to_string();
+    let streams = || {
+        let output = Command::new("/bin/ps")
+            .args(["-A", "-o", "command="])
+            .output();
+        String::from_utf8_lossy(&output.unwrap().stdout)
+            .lines()
+            .filter(|line| line.contains(" subscribe ") && line.contains(&*place))
+            .count()
+    };
+    far.set_connected(false);
+    let since = Instant::now();
+    desk.until("the loss to be noticed", |model| {
+        model.machine(&there.computer)?.lost.then_some(())
+    });
+    assert!(since.elapsed() < Duration::from_secs(5));
+    assert!(desk.model.sessions[&there].stale && desk.model.sessions[&there].layout.is_some());
+    assert!(!desk.model.sessions[&here("api")].stale);
+    near.msg(
+        "api",
+        &["rename-tab", "--tab-id", "1", "--name", "still here"],
+    );
+    far.msg(
+        "api",
+        &["rename-tab", "--tab-id", "1", "--name", "changed meanwhile"],
+    );
+    let named = |model: &Model, session: &Address, name: &str| {
+        let layout = model.sessions[session].layout.as_ref()?;
+        (layout.tabs[0].name.as_deref() == Some(name)).then_some(())
+    };
+    desk.until("a change here", |model| {
+        named(model, &here("api"), "still here")
+    });
+    assert!(named(&desk.model, &there, "changed meanwhile").is_none());
+    let chat = desk.model.chat.as_ref().unwrap();
+    assert!(
+        matches!(&chat.view, View::Open { items, .. } if items.len() == 2),
+        "it stays readable"
+    );
+
+    // It comes back by itself, to the same server and with everything that was missed.
+    far.set_connected(true);
+    desk.until("a change that was missed", |model| {
+        named(model, &there, "changed meanwhile")
+    });
+    assert!(desk.model.machine(&there.computer).unwrap().is_connected());
+    desk.until_chat_says("I am far away", Readiness::Working);
+
+    // Letting go of it stops everything that ran for it there, and nothing else.
+    desk.model.disconnect(&there.computer);
+    desk.until("the server to be gone", |model| {
+        (model.machines.len() == 1).then_some(())
+    });
+    assert!(desk.model.chat.is_none());
+    wait_for("the streams there to end", || {
+        (streams() == 0).then_some(())
+    });
+    assert_eq!(names(&far), 2, "its sessions keep running");
+    near.msg(
+        "api",
+        &["rename-tab", "--tab-id", "1", "--name", "and still"],
+    );
+    desk.until("another change here", |model| {
+        named(model, &here("api"), "and still")
+    });
+}
+
+/// A private directory on a real server, with a `vvmux` that keeps to it.
+struct Server {
+    /// What to give `ssh` before a command.
+    login: Vec<String>,
+    root: String,
+    remote: Remote,
+}
+
+impl Server {
+    /// Use the server from `GVMUX_TEST_SERVER`, such as `vvssh -p 2222 me@server /opt/vvmux`.
+    fn new() -> Self {
+        let address = std::env::var("GVMUX_TEST_SERVER").expect("set GVMUX_TEST_SERVER");
+        let words = address.split_whitespace().collect::<Vec<_>>();
+        let [how, login @ .., vvmux] = words.as_slice() else {
+            panic!("expected `vvssh`, the server and the path of its vvmux");
+        };
+        let mut server = Self {
+            login: login.iter().map(|&word| word.to_owned()).collect(),
+            root: String::new(),
+            remote: address.parse().unwrap(),
+        };
+        let root = server.shell("mktemp -d /tmp/gvmux-test.XXXXXX", b"");
+        root.trim().clone_into(&mut server.root);
+        assert!(server.root.starts_with("/tmp/gvmux-test."));
+        let root = &server.root;
+        let script = format!(
+            "#!/bin/sh\nexport XDG_RUNTIME_DIR={root}/run XDG_STATE_HOME={root}/state \
+             XDG_CONFIG_HOME={root}/config HOME={root}/home SHELL=/bin/sh AGENT_MESH_WATCH=off\n\
+             exec {vvmux} \"$@\"\n"
+        );
+        server.shell(
+            &format!(
+                "cd {root} && mkdir -m 700 run state config home && cat > vvmux && chmod 700 vvmux"
+            ),
+            script.as_bytes(),
+        );
+        server.remote = format!("{how} {} {root}/vvmux", login.join(" "))
+            .parse()
+            .unwrap();
+        server
+    }
+
+    fn shell(&self, line: &str, input: &[u8]) -> String {
+        use std::io::Write;
+        let mut child = Command::new("ssh")
+            .args(["-o", "BatchMode=yes"])
+            .args(&self.login)
+            .arg(line)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "`{line}` failed there");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The processes that run for this test, besides the servers of its sessions.
+    fn helpers(&self) -> Vec<String> {
+        // Written so that the search does not find itself.
+        let hidden = self.root.replace("gvmux-test", "[g]vmux-test");
+        self.shell(&format!("ps -eo args= | grep \"{hidden}\" || true"), b"")
+            .lines()
+            .filter(|line| line.contains("subscribe") || line.contains("-log.jsonl"))
+            .filter(|line| !line.contains("/home/claude"))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let root = &self.root;
+        if root.starts_with("/tmp/gvmux-test.") {
+            let end = format!("{root}/vvmux kill-session --target=live; sleep 0.5; rm -rf {root}");
+            let _ = self.shell(&end, b"");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a server, named by GVMUX_TEST_SERVER"]
+fn a_real_server_is_used_from_the_list_to_the_chat() {
+    let world = World::new();
+    let server = Server::new();
+    let root = &server.root;
+    let mut desk = Desk::new(&world);
+    let computer = Computer::from(server.remote.clone());
+    let live = Address::new(computer.clone(), "live");
+    let started = Instant::now();
+    desk.model.connect(server.remote.clone(), Instant::now());
+    desk.until("the server's list", |model| {
+        let machine = model.machine(&computer)?;
+        (machine.is_connected() && machine.scanned).then_some(())
+    });
+    println!("connected after {:?}", started.elapsed());
+    let started = Instant::now();
+    desk.model.create(&computer, "live").unwrap();
+    let vvmux = |arguments: &str| server.shell(&format!("{root}/vvmux {arguments}"), b"");
+    desk.until("the new session", |model| {
+        model.sessions.get(&live)?.layout.as_ref().map(|_| ())
+    });
+    println!("created after {:?}", started.elapsed());
+    desk.model.cancel();
+
+    // An agent whose conversation is long, and not only in English.
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../vvmux/tests/fixtures/agent-providers");
+    let packed = Command::new("tar")
+        .args([
+            "--no-xattrs",
+            "-cf",
+            "-",
+            "-C",
+            fixture.to_str().unwrap(),
+            "claude",
+        ])
+        .env("COPYFILE_DISABLE", "1")
+        .output()
+        .unwrap();
+    server.shell(&format!("tar -xf - -C {root}"), &packed.stdout);
+    vvmux(&format!("plugin install {root}/claude --yes"));
+    let padding = "é".repeat(500_000);
+    let log = (0..5)
+        .map(|number| {
+            format!(
+                "{{\"type\":\"assistant\",\"uuid\":\"m{number}\",\"message\":{{\"content\":[{{\"type\":\
+                 \"text\",\"text\":\"message {number} {}\"}}]}}}}\n",
+                if number == 0 { &padding } else { "" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    server.shell(&format!("cat > {root}/home/live-log.jsonl"), log.as_bytes());
+    server.shell(
+        &format!("cat > {root}/home/claude && chmod 700 {root}/home/claude"),
+        AGENT.as_bytes(),
+    );
+    vvmux(&format!(
+        "msg -t live submit --pane-id 1 \"VVMUX_TEST_BIN={root}/vvmux exec {root}/home/claude \
+         {root}/home/live-log.jsonl live 1\""
+    ));
+    wait_for("the agent to start", || {
+        vvmux("msg -t live get-text --pane-id 1")
+            .contains("ready")
+            .then_some(())
+    });
+    vvmux(&format!(
+        "msg -t live report-agent --pane-id 1 --agent claude --state idle --source fake \
+         --sequence 1 --agent-session-id live-log --agent-session-path {root}/home/live-log.jsonl"
+    ));
+    desk.until("the agent in the list", |model| {
+        let layout = model.sessions[&live].layout.as_ref()?;
+        layout.tabs[0].panes[0].agent.as_ref().map(|_| ())
+    });
+    let started = Instant::now();
+    desk.model.open_chat(&live, 1, 1);
+    desk.until_chat_says("message 4 ", Readiness::Ready);
+    println!("conversation shown after {:?}", started.elapsed());
+    let started = Instant::now();
+    desk.model.send("it's for you, not $HOME");
+    desk.until_chat_says("it's for you, not $HOME", Readiness::Working);
+    println!("answer shown after {:?}", started.elapsed());
+    assert_eq!(desk.cleared.len(), 1);
+    assert!(
+        !server.helpers().is_empty(),
+        "the search has to find something"
+    );
+
+    // Take the shared connection away, as a dropped network would.
+    let uid = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+    let sockets = format!("/tmp/gvmux-{}", uid.trim());
+    let mut broken = 0;
+    for socket in fs::read_dir(sockets).unwrap().flatten() {
+        let ended = Command::new("ssh")
+            .args(["-O", "exit", "-S", socket.path().to_str().unwrap()])
+            .args(&server.login)
+            .output()
+            .unwrap();
+        broken += usize::from(ended.status.success());
+    }
+    assert!(broken > 0, "nothing to break");
+    vvmux("msg -t live rename-tab --name afterwards");
+    let started = Instant::now();
+    desk.until("a change after the break", |model| {
+        let layout = model.sessions[&live].layout.as_ref()?;
+        (layout.tabs[0].name.as_deref() == Some("afterwards")).then_some(())
+    });
+    println!("up to date again after {:?}", started.elapsed());
+    desk.model.send("lost?");
+    assert_eq!(desk.cleared.len(), 1, "the agent is still working");
+
+    desk.model.disconnect(&computer);
+    desk.until("the server to be gone", |model| {
+        (model.machines.len() == 1).then_some(())
+    });
+    wait_for("everything there to end", || {
+        server.helpers().is_empty().then_some(())
+    });
 }
 
 #[test]
@@ -596,7 +980,7 @@ fn each_chat_reads_and_prompts_its_own_agent() {
 fn a_foreign_program_is_not_mistaken_for_vvmux() {
     let chosen = Path::new("/bin/ls");
     assert_eq!(
-        exe::locate(Some(chosen), &Cancel::default()),
+        exe::locate(&Computer::This, Some(chosen), &Cancel::default()),
         Err(exe::Missing::Unusable(chosen.into()))
     );
     assert!(

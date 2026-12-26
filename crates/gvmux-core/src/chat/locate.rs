@@ -70,17 +70,39 @@ fn is_plain(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+/// What another computer needs to know to find a conversation by the same rules.
+pub(super) fn describe(conversation: &Conversation) -> Result<(String, String), Absent> {
+    let id = conversation.id.as_deref().filter(|id| is_plain(id));
+    if let Some(path) = &conversation.path {
+        check(Path::new(path), id)?;
+        // It is sent as a line of its own.
+        let sound = path.starts_with('/') && !path.contains(char::is_control);
+        return sound
+            .then(|| (String::new(), path.clone()))
+            .ok_or(Absent::Unreadable);
+    }
+    let id = id.ok_or(Absent::NotReported)?;
+    Ok((id.to_owned(), String::new()))
+}
+
 /// Check a path that came from inside a pane.
-fn reported(path: &Path, id: Option<&str>) -> Result<PathBuf, Absent> {
+fn check(path: &Path, id: Option<&str>) -> Result<(), Absent> {
     let is_log = path.is_absolute() && path.extension().is_some_and(|kind| kind == "jsonl");
     let names_id = id.is_none_or(|id| {
         path.file_stem()
             .and_then(|stem| stem.to_str())
             .is_some_and(|stem| stem.ends_with(id))
     });
-    if !is_log || !names_id {
-        return Err(Absent::Unreadable);
+    if is_log && names_id {
+        Ok(())
+    } else {
+        Err(Absent::Unreadable)
     }
+}
+
+/// Resolve a path that came from inside a pane.
+fn reported(path: &Path, id: Option<&str>) -> Result<PathBuf, Absent> {
+    check(path, id)?;
     path.canonicalize().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             Absent::NotFound
@@ -216,6 +238,35 @@ mod tests {
             check("gone", &root.join("gone.jsonl")),
             Err(Absent::NotFound)
         );
+    }
+
+    #[test]
+    fn another_computer_is_told_no_more_than_would_be_opened_here() {
+        let describe =
+            |id, path: Option<&str>| describe(&conversation("claude", id, path.map(Path::new)));
+        assert_eq!(
+            describe(Some("abc"), None),
+            Ok(("abc".into(), String::new()))
+        );
+        let path = "/home/me/.claude/projects/p/abc.jsonl";
+        assert_eq!(
+            describe(Some("abc"), Some(path)),
+            Ok((String::new(), path.into()))
+        );
+        assert_eq!(describe(None, None), Err(Absent::NotReported));
+        assert_eq!(describe(Some("../abc"), None), Err(Absent::NotReported));
+        for path in [
+            "/etc/passwd",
+            "abc.jsonl",
+            "/tmp/other.jsonl",
+            "/tmp/x\n/abc.jsonl",
+        ] {
+            assert_eq!(
+                describe(Some("abc"), Some(path)),
+                Err(Absent::Unreadable),
+                "{path:?}"
+            );
+        }
     }
 
     #[test]

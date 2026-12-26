@@ -13,10 +13,11 @@ use crate::chat::Follower;
 use crate::client;
 use crate::client::exe::{self, Program};
 use crate::client::process::Cancel;
+use crate::client::ssh::Computer;
 use crate::client::stream::{self, Subscription};
-use crate::model::{Effect, Message};
+use crate::model::{Address, Effect, Message};
 
-/// Sessions read at the same time. More would only make a busy machine busier.
+/// Sessions of one computer read at the same time. More would only make a busy machine busier.
 const READERS: usize = 4;
 /// Longest quitting waits for commands that are being stopped. They react within milliseconds.
 const STOP_TIMEOUT: Duration = Duration::from_millis(500);
@@ -100,10 +101,9 @@ impl Pool {
     }
 }
 
-/// Runs commands, event streams and the chat reader.
+/// Everything that runs for one computer. A slow one keeps only its own work waiting.
 #[derive(Debug)]
-pub struct Worker {
-    post: Post,
+struct Station {
     program: Option<Program>,
     /// Abandons reads that belong to the current program.
     cancel: Cancel,
@@ -114,53 +114,99 @@ pub struct Worker {
     /// Changing sessions, strictly in the order the user asked.
     actions: Pool,
     streams: HashMap<String, Subscription>,
-    chat: Option<Follower>,
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        self.streams.clear();
-        self.chat = None;
-        // Reads are worth stopping. Changes are left to finish: they may already have happened.
-        self.discovery.jobs = None;
-        self.readers.jobs = None;
-        self.actions.jobs = None;
-        let deadline = Instant::now() + STOP_TIMEOUT;
-        while !(self.discovery.is_finished() && self.readers.is_finished())
-            && Instant::now() < deadline
-        {
-            thread::sleep(STOP_POLL);
-        }
-    }
-}
-
-impl Worker {
-    /// Start the threads.
-    #[must_use]
-    pub fn new(post: Post) -> Self {
+impl Station {
+    fn new() -> Self {
         Self {
-            post,
             program: None,
             cancel: Cancel::default(),
             discovery: Pool::new(1),
             readers: Pool::new(READERS),
             actions: Pool::new(1),
             streams: HashMap::new(),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.discovery.is_finished() && self.readers.is_finished()
+    }
+
+    /// Stop everything that does not change a session, without waiting for it.
+    fn stop(&mut self) {
+        self.cancel.cancel();
+        self.streams.clear();
+        // Reads are worth stopping. Changes are left to finish: they may already have happened.
+        self.discovery.jobs = None;
+        self.readers.jobs = None;
+        self.actions.jobs = None;
+    }
+}
+
+/// Runs commands, event streams and the chat reader.
+#[derive(Debug)]
+pub struct Worker {
+    post: Post,
+    stations: HashMap<Computer, Station>,
+    chat: Option<(Computer, Follower)>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.chat = None;
+        for station in self.stations.values_mut() {
+            station.stop();
+        }
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while !self.stations.values().all(Station::is_finished) && Instant::now() < deadline {
+            thread::sleep(STOP_POLL);
+        }
+    }
+}
+
+impl Worker {
+    /// Prepare to work for the computers that effects will name.
+    #[must_use]
+    pub fn new(post: Post) -> Self {
+        Self {
+            post,
+            stations: HashMap::new(),
             chat: None,
         }
     }
 
-    /// Use this program from now on. Everything started with another one is stopped.
-    pub fn select(&mut self, program: Option<&Program>) {
-        if self.program.as_ref() == program {
+    /// The program in use for a computer.
+    #[must_use]
+    pub fn program(&self, computer: &Computer) -> Option<&Program> {
+        self.stations.get(computer)?.program.as_ref()
+    }
+
+    /// Use this program for its computer. Everything started with another one there is stopped.
+    fn select(&mut self, program: Program) {
+        let computer = program.computer.clone();
+        let station = self.station(&computer);
+        if station.program.as_ref() == Some(&program) {
             return;
         }
-        self.cancel.cancel();
-        self.cancel = Cancel::default();
-        self.streams.clear();
-        self.chat = None;
-        self.program = program.cloned();
+        station.cancel.cancel();
+        station.cancel = Cancel::default();
+        station.streams.clear();
+        station.program = Some(program);
+        self.chat.take_if(|(other, _)| *other == computer);
+    }
+
+    /// Stop everything that concerns a computer.
+    fn forget(&mut self, computer: &Computer) {
+        self.chat.take_if(|(other, _)| other == computer);
+        if let Some(mut station) = self.stations.remove(computer) {
+            station.stop();
+        }
+    }
+
+    fn station(&mut self, computer: &Computer) -> &mut Station {
+        self.stations
+            .entry(computer.clone())
+            .or_insert_with(Station::new)
     }
 
     /// Start the work behind an effect.
@@ -168,85 +214,118 @@ impl Worker {
     /// Returns the effect when it concerns the window rather than a command.
     pub fn run(&mut self, effect: Effect) -> Option<Effect> {
         let post = self.post.clone();
-        let cancel = self.cancel.clone();
-        if let Effect::Locate { ticket, chosen } = effect {
-            self.discovery.run(move || {
-                let result = exe::locate(chosen.as_deref(), &cancel);
-                post.send(Message::Located(ticket, result));
-            });
-            return None;
+        match effect {
+            Effect::Locate {
+                ticket,
+                computer,
+                chosen,
+            } => {
+                let station = self.station(&computer);
+                let cancel = station.cancel.clone();
+                station.discovery.run(move || {
+                    let result = exe::locate(&computer, chosen.as_deref(), &cancel);
+                    post.send(Message::Located(ticket, result));
+                });
+            }
+            Effect::Use(program) => self.select(program),
+            Effect::Forget(computer) => self.forget(&computer),
+            Effect::Unwatch(session) => {
+                if let Some(station) = self.stations.get_mut(&session.computer) {
+                    station.streams.remove(&session.session);
+                }
+            }
+            Effect::CloseChat => self.chat = None,
+            Effect::CheckChat => {
+                if let Some((_, chat)) = &self.chat {
+                    chat.identify();
+                }
+            }
+            Effect::EarlierChat => {
+                if let Some((_, chat)) = &self.chat {
+                    chat.earlier();
+                }
+            }
+            effect => return self.run_command(effect),
         }
-        let Some(program) = self.program.clone() else {
+        None
+    }
+
+    /// Start a command of the program that is in use where the effect belongs.
+    fn run_command(&mut self, effect: Effect) -> Option<Effect> {
+        let computer = match &effect {
+            Effect::Scan(_, computer) | Effect::Send { computer, .. } => computer,
+            Effect::Read { session, .. }
+            | Effect::Watch { session, .. }
+            | Effect::Go { session, .. }
+            | Effect::NewTab { session, .. }
+            | Effect::Create { session, .. } => &session.computer,
+            Effect::OpenChat { target, .. } => &target.session.computer,
+            _ => return Some(effect),
+        };
+        let Some(station) = self.stations.get_mut(computer) else {
             return Some(effect);
         };
+        let Some(program) = station.program.clone() else {
+            return Some(effect);
+        };
+        let post = self.post.clone();
+        let cancel = station.cancel.clone();
         match effect {
-            Effect::Scan(ticket) => self.discovery.run(move || {
+            Effect::Scan(ticket, _) => station.discovery.run(move || {
                 let result = client::inventory(&program, &cancel);
                 post.send(Message::Scanned(ticket, result));
             }),
-            Effect::Read { ticket, session } => self.readers.run(move || {
-                let result = client::layout(&program, &session, &cancel);
+            Effect::Read { ticket, session } => station.readers.run(move || {
+                let result = client::layout(&program, &session.session, &cancel);
                 post.send(Message::Read(ticket, session, result));
             }),
             Effect::Watch { ticket, session } => {
-                let name = session.clone();
-                let stream = stream::subscribe(program, &session, move |event| {
-                    post.send(Message::Stream(ticket, name.clone(), event));
+                let name = session.session.clone();
+                let stream = stream::subscribe(program, &name, move |event| {
+                    post.send(Message::Stream(ticket, session.clone(), event));
                 });
                 // Replacing an entry stops the stream it held.
-                self.streams.insert(session, stream);
-            }
-            Effect::Unwatch(session) => {
-                self.streams.remove(&session);
+                station.streams.insert(name, stream);
             }
             Effect::Go {
                 ticket,
-                session,
+                session: Address { session, .. },
                 instance,
                 revision,
                 place,
-            } => self.actions.run(move || {
+            } => station.actions.run(move || {
                 let result = client::go_to(&program, &session, &instance, revision, place);
                 post.send(Message::Went(ticket, result));
             }),
             Effect::NewTab {
                 ticket,
-                session,
+                session: Address { session, .. },
                 instance,
-            } => self.actions.run(move || {
+            } => station.actions.run(move || {
                 let result = client::new_tab(&program, &session, &instance);
                 post.send(Message::TabOpened(ticket, result));
             }),
-            Effect::Create { ticket, session } => self.actions.run(move || {
-                let result = client::create(&program, &session);
+            Effect::Create { ticket, session } => station.actions.run(move || {
+                let result = client::create(&program, &session.session);
                 post.send(Message::Created(ticket, session, result));
             }),
             // Waiting for an agent to react takes seconds and must not hold up navigation.
-            Effect::Send { ticket, prompt } => {
+            Effect::Send { ticket, prompt, .. } => {
                 thread::spawn(move || {
                     let result = client::prompt(&program, &prompt);
                     post.send(Message::Sent(ticket, result));
                 });
             }
             Effect::OpenChat { ticket, target } => {
-                self.chat = Some(Follower::start(
+                let computer = program.computer.clone();
+                let follower = Follower::start(
                     program,
-                    target.session,
+                    target.session.session,
                     target.instance,
                     target.pane,
                     move |update| post.send(Message::Chat(ticket, update)),
-                ));
-            }
-            Effect::CloseChat => self.chat = None,
-            Effect::CheckChat => {
-                if let Some(chat) = &self.chat {
-                    chat.identify();
-                }
-            }
-            Effect::EarlierChat => {
-                if let Some(chat) = &self.chat {
-                    chat.earlier();
-                }
+                );
+                self.chat = Some((computer, follower));
             }
             effect => return Some(effect),
         }
@@ -258,7 +337,45 @@ impl Worker {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::client::ssh::Remote;
+
+    #[test]
+    fn a_computer_that_hangs_keeps_only_its_own_work_waiting() {
+        let (post, _messages) = Post::new(|| {});
+        let mut worker = Worker::new(post);
+        let program = |computer: Computer| Program {
+            computer,
+            path: "/bin/vvmux".into(),
+            version: "0.5.7".into(),
+            vvssh: None,
+            environment: BTreeMap::new(),
+        };
+        let there = Computer::from("server".parse::<Remote>().unwrap());
+        worker.select(program(Computer::This));
+        worker.select(program(there.clone()));
+        let (release, blocked) = mpsc::channel::<()>();
+        worker.station(&there).discovery.run(move || {
+            let _ = blocked.recv();
+        });
+        let (done, finished) = mpsc::channel();
+        worker
+            .station(&Computer::This)
+            .discovery
+            .run(move || done.send(()).unwrap());
+        finished.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Letting go of it does not wait for it either, and the other one stays usable.
+        let begun = Instant::now();
+        worker.forget(&there);
+        assert!(begun.elapsed() < STOP_TIMEOUT);
+        assert_eq!(worker.program(&there), None);
+        assert!(worker.program(&Computer::This).is_some());
+        assert!(!worker.stations[&Computer::This].cancel.is_cancelled());
+        drop(release);
+    }
 
     #[test]
     fn a_pool_with_one_thread_keeps_the_order() {
@@ -298,7 +415,8 @@ mod tests {
     fn effects_without_a_program_or_for_the_window_are_handed_back() {
         let (post, _messages) = Post::new(|| {});
         let mut worker = Worker::new(post);
-        assert_eq!(worker.run(Effect::Scan(1)), Some(Effect::Scan(1)));
+        let scan = Effect::Scan(1, Computer::This);
+        assert_eq!(worker.run(scan.clone()), Some(scan));
         assert_eq!(
             worker.run(Effect::CloseTerminal),
             Some(Effect::CloseTerminal)

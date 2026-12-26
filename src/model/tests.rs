@@ -2,6 +2,10 @@ use super::*;
 use crate::client::process::RunError;
 use crate::client::wire::{Agent, Listed, Tab};
 
+fn here(name: &str) -> Address {
+    Address::new(Computer::This, name)
+}
+
 /// A model with a program selected, driven by a clock that only moves when told to.
 struct Desk {
     model: Model,
@@ -21,6 +25,7 @@ impl Desk {
             [
                 Effect::Locate {
                     ticket,
+                    computer: Computer::This,
                     chosen: None,
                 },
             ] => *ticket,
@@ -52,7 +57,7 @@ impl Desk {
             .iter()
             .rev()
             .find_map(|effect| match effect {
-                Effect::Scan(ticket) => Some(*ticket),
+                Effect::Scan(ticket, _) => Some(*ticket),
                 _ => None,
             })
             .expect("a scan is pending");
@@ -79,7 +84,7 @@ impl Desk {
         let mut answered = 0;
         for effect in effects {
             match effect {
-                Effect::Read { ticket, session } if session == name => {
+                Effect::Read { ticket, session } if session == here(name) => {
                     self.tell(Message::Read(ticket, session, Ok(layout.clone())));
                     answered += 1;
                 }
@@ -113,7 +118,7 @@ impl Desk {
                     session,
                     instance: to,
                 } => {
-                    assert_eq!((session.as_str(), to.as_str()), (name, instance));
+                    assert_eq!((&session, to.as_str()), (&here(name), instance));
                     Some(ticket)
                 }
                 _ => None,
@@ -124,8 +129,10 @@ impl Desk {
 
 fn program() -> Program {
     Program {
+        computer: Computer::This,
         path: "/bin/vvmux".into(),
         version: "0.5.7".into(),
+        vvssh: None,
         environment: BTreeMap::new(),
     }
 }
@@ -171,7 +178,7 @@ fn opening_verifies_attaches_moves_and_only_then_allows_typing() {
     desk.list(&[("api", "a")]);
     desk.answer_reads("api", &layout("i", 4, 1));
 
-    desk.model.open("api", Place::Tab(2));
+    desk.model.open(&here("api"), Place::Tab(2));
     assert_eq!(desk.model.typing_terminal(), None);
     desk.answer_reads("api", &layout("i", 4, 1));
     let ticket = desk.attached("api", "i");
@@ -199,11 +206,11 @@ fn switching_keeps_the_old_terminal_until_the_new_target_is_verified() {
     desk.list(&[("api", "a"), ("docs", "d")]);
     desk.answer_reads("api", &layout("i", 1, 1));
     desk.answer_reads("docs", &layout("j", 1, 1));
-    desk.model.open("api", Place::Current);
+    desk.model.open(&here("api"), Place::Current);
     let first = desk.settle("api", &layout("i", 1, 1));
     assert_eq!(desk.model.typing_terminal(), Some(first));
 
-    desk.model.open("docs", Place::Tab(1));
+    desk.model.open(&here("docs"), Place::Tab(1));
     assert_eq!(desk.model.visible_terminal(), Some(first));
     assert_eq!(
         desk.model.typing_terminal(),
@@ -217,7 +224,7 @@ fn switching_keeps_the_old_terminal_until_the_new_target_is_verified() {
         "cancel returns to it"
     );
 
-    desk.model.open("docs", Place::Tab(1));
+    desk.model.open(&here("docs"), Place::Tab(1));
     desk.answer_reads("docs", &layout("j", 1, 1));
     let effects = desk.take();
     assert!(effects.iter().any(is_close));
@@ -239,23 +246,23 @@ fn a_late_answer_for_an_abandoned_trip_is_ignored() {
     for name in ["a", "b", "c"] {
         desk.answer_reads(name, &layout(name, 1, 1));
     }
-    desk.model.open("a", Place::Current);
+    desk.model.open(&here("a"), Place::Current);
     let first = desk.settle("a", &layout("a", 1, 1));
 
-    desk.model.open("b", Place::Current);
+    desk.model.open(&here("b"), Place::Current);
     let delayed = desk.take();
-    desk.model.open("c", Place::Current);
+    desk.model.open(&here("c"), Place::Current);
     for effect in delayed {
         if let Effect::Read { ticket, session } = effect {
             desk.tell(Message::Read(ticket, session, Ok(layout("b", 1, 1))));
         }
     }
     assert!(!desk.take().iter().any(is_close), "b must not take over");
-    desk.model.open("c", Place::Current);
+    desk.model.open(&here("c"), Place::Current);
     desk.answer_reads("c", &layout("c", 1, 1));
     desk.tell(Message::TerminalClosed(first));
     desk.attached("c", "c");
-    assert_eq!(desk.model.open_session(), Some("c"));
+    assert_eq!(desk.model.open_session(), Some(&here("c")));
 }
 
 #[test]
@@ -264,11 +271,12 @@ fn a_click_on_a_row_of_a_replaced_session_goes_nowhere() {
     desk.list(&[("api", "a"), ("docs", "d")]);
     desk.answer_reads("api", &layout("old", 1, 1));
     desk.answer_reads("docs", &layout("j", 1, 1));
-    desk.model.open("docs", Place::Current);
+    desk.model.open(&here("docs"), Place::Current);
     let docs = desk.settle("docs", &layout("j", 1, 1));
     desk.take();
 
-    desk.model.open("api", Place::Pane { tab: 2, pane: 3 });
+    desk.model
+        .open(&here("api"), Place::Pane { tab: 2, pane: 3 });
     // The replacement happens to have a tab and a pane with the same numbers.
     desk.answer_reads("api", &layout("new", 1, 1));
     let effects = desk.take();
@@ -286,7 +294,8 @@ fn a_click_on_a_row_of_a_replaced_session_goes_nowhere() {
     assert!(desk.model.remark().unwrap().contains("replaced"));
 
     // Now that the row shows the new server, the same click is meant for it.
-    desk.model.open("api", Place::Pane { tab: 2, pane: 3 });
+    desk.model
+        .open(&here("api"), Place::Pane { tab: 2, pane: 3 });
     desk.answer_reads("api", &layout("new", 1, 1));
     assert!(desk.take().iter().any(is_close));
 }
@@ -296,11 +305,11 @@ fn moving_within_the_open_session_reuses_its_terminal() {
     let mut desk = Desk::new();
     desk.list(&[("api", "a")]);
     desk.answer_reads("api", &layout("i", 1, 1));
-    desk.model.open("api", Place::Current);
+    desk.model.open(&here("api"), Place::Current);
     let ticket = desk.settle("api", &layout("i", 1, 1));
     desk.take();
 
-    desk.model.open("api", Place::Tab(2));
+    desk.model.open(&here("api"), Place::Tab(2));
     desk.answer_reads("api", &layout("i", 1, 1));
     let effects = desk.take();
     assert!(!effects.iter().any(is_close));
@@ -322,7 +331,7 @@ fn a_terminal_that_is_never_accepted_is_given_up() {
     let mut desk = Desk::new();
     desk.list(&[("api", "a")]);
     desk.answer_reads("api", &layout("i", 1, 1));
-    desk.model.open("api", Place::Current);
+    desk.model.open(&here("api"), Place::Current);
     desk.answer_reads("api", &layout("i", 1, 1));
     let ticket = desk.attached("api", "i");
     desk.wait(ATTACH_TIMEOUT);
@@ -337,7 +346,7 @@ fn a_terminal_that_closes_on_its_own_leaves_a_way_back() {
     let mut desk = Desk::new();
     desk.list(&[("api", "a")]);
     desk.answer_reads("api", &layout("i", 1, 1));
-    desk.model.open("api", Place::Current);
+    desk.model.open(&here("api"), Place::Current);
     let ticket = desk.settle("api", &layout("i", 1, 1));
     desk.tell(Message::TerminalClosed(ticket + 100));
     assert_eq!(
@@ -347,8 +356,8 @@ fn a_terminal_that_closes_on_its_own_leaves_a_way_back() {
     );
     desk.tell(Message::TerminalClosed(ticket));
     assert!(matches!(desk.model.terminal, Terminal::None(Some(_))));
-    assert_eq!(desk.model.last_session.as_deref(), Some("api"));
-    assert!(desk.model.sessions.contains_key("api"));
+    assert_eq!(desk.model.last_session, Some(here("api")));
+    assert!(desk.model.sessions.contains_key(&here("api")));
 }
 
 #[test]
@@ -360,17 +369,17 @@ fn a_failed_scan_is_not_an_empty_one() {
         .take()
         .iter()
         .find_map(|effect| match effect {
-            Effect::Scan(ticket) => Some(*ticket),
+            Effect::Scan(ticket, _) => Some(*ticket),
             _ => None,
         })
         .unwrap();
     desk.tell(Message::Scanned(ticket, Err(RunError::TimedOut.into())));
-    assert!(desk.model.sessions.contains_key("api"));
-    assert!(desk.model.scan_error.is_some());
+    assert!(desk.model.sessions.contains_key(&here("api")));
+    assert!(desk.model.this_machine().scan_error.is_some());
     desk.wait(SCAN_INTERVAL);
     desk.list(&[]);
     assert!(desk.model.sessions.is_empty());
-    assert_eq!(desk.model.scan_error, None);
+    assert_eq!(desk.model.this_machine().scan_error, None);
 }
 
 #[test]
@@ -382,24 +391,28 @@ fn a_replaced_session_drops_everything_known_about_the_old_one() {
     desk.take();
     desk.wait(SCAN_INTERVAL);
     desk.list(&[("api", "other"), ("docs", "d")]);
-    assert!(desk.model.sessions["api"].layout.is_none());
+    assert!(desk.model.sessions[&here("api")].layout.is_none());
     assert!(
-        desk.model.sessions["docs"].layout.is_some(),
+        desk.model.sessions[&here("docs")].layout.is_some(),
         "the other session is untouched"
     );
     let effects = desk.take();
-    assert!(effects.contains(&Effect::Unwatch("api".into())));
-    assert!(!effects.contains(&Effect::Unwatch("docs".into())));
+    assert!(effects.contains(&Effect::Unwatch(here("api"))));
+    assert!(!effects.contains(&Effect::Unwatch(here("docs"))));
 }
 
 #[test]
 fn an_older_reading_does_not_undo_a_newer_one() {
     let mut desk = Desk::new();
     desk.list(&[("api", "a")]);
-    desk.tell(Message::Read(900, "api".into(), Ok(layout("i", 8, 2))));
-    desk.tell(Message::Read(901, "api".into(), Ok(layout("i", 7, 1))));
+    desk.tell(Message::Read(900, here("api"), Ok(layout("i", 8, 2))));
+    desk.tell(Message::Read(901, here("api"), Ok(layout("i", 7, 1))));
     assert_eq!(
-        desk.model.sessions["api"].layout.as_ref().unwrap().revision,
+        desk.model.sessions[&here("api")]
+            .layout
+            .as_ref()
+            .unwrap()
+            .revision,
         8
     );
 }
@@ -417,10 +430,10 @@ fn a_burst_of_events_costs_one_reading() {
             _ => {}
         }
     }
-    desk.tell(Message::Read(read, "api".into(), Ok(layout("i", 1, 1))));
+    desk.tell(Message::Read(read, here("api"), Ok(layout("i", 1, 1))));
     desk.tell(Message::Stream(
         watch,
-        "api".into(),
+        here("api"),
         Event::Ready { instance: None },
     ));
     desk.model.tick(desk.now);
@@ -435,7 +448,7 @@ fn a_burst_of_events_costs_one_reading() {
             instance: None,
             agent: false,
         };
-        desk.tell(Message::Stream(watch, "api".into(), event));
+        desk.tell(Message::Stream(watch, here("api"), event));
     }
     desk.model.tick(desk.now);
     assert!(desk.take().is_empty());
@@ -460,9 +473,9 @@ fn a_lost_stream_is_retried_without_touching_the_terminal() {
             _ => None,
         })
         .unwrap();
-    desk.model.open("api", Place::Current);
+    desk.model.open(&here("api"), Place::Current);
     let terminal = desk.settle("api", &layout("i", 1, 1));
-    desk.tell(Message::Stream(watch, "api".into(), Event::Lost));
+    desk.tell(Message::Stream(watch, here("api"), Event::Lost));
     assert_eq!(desk.model.typing_terminal(), Some(terminal));
     desk.take();
     desk.model.tick(desk.now);
@@ -480,7 +493,7 @@ fn a_lost_stream_is_retried_without_touching_the_terminal() {
             .any(|effect| matches!(effect, Effect::Watch { ticket, .. } if *ticket != watch))
     );
     // A straggler from the stream that was given up changes nothing.
-    desk.tell(Message::Stream(watch, "api".into(), Event::Ended));
+    desk.tell(Message::Stream(watch, here("api"), Event::Ended));
     assert!(desk.take().is_empty());
 }
 
@@ -491,7 +504,7 @@ fn incompatible_and_stalled_sessions_are_listed_but_left_alone() {
         .take()
         .iter()
         .find_map(|effect| match effect {
-            Effect::Scan(ticket) => Some(*ticket),
+            Effect::Scan(ticket, _) => Some(*ticket),
             _ => None,
         })
         .unwrap();
@@ -517,32 +530,32 @@ fn incompatible_and_stalled_sessions_are_listed_but_left_alone() {
             .any(|effect| matches!(effect, Effect::Read { .. } | Effect::Watch { .. }))
     );
     assert_eq!(desk.model.sessions.len(), 2);
-    assert_eq!(
-        desk.model.is_compatible(&desk.model.sessions["old"]),
-        Some(false)
-    );
+    assert_eq!(desk.model.is_compatible(&here("old")), Some(false));
 }
 
 #[test]
 fn a_created_session_opens_once_and_a_doubtful_one_is_not_retried() {
     let mut desk = Desk::new();
     desk.list(&[("main", "m")]);
-    assert_eq!(desk.model.suggested_name(), "main-2");
-    assert!(desk.model.create("main").is_err());
-    assert!(desk.model.create("two words").is_err());
+    assert_eq!(desk.model.suggested_name(&Computer::This), "main-2");
+    assert!(desk.model.create(&Computer::This, "main").is_err());
+    assert!(desk.model.create(&Computer::This, "two words").is_err());
     desk.take();
-    desk.model.create("work").unwrap();
-    assert!(desk.model.create("work").is_err(), "a second submission");
+    desk.model.create(&Computer::This, "work").unwrap();
+    assert!(
+        desk.model.create(&Computer::This, "work").is_err(),
+        "a second submission"
+    );
     let ticket = match desk.take().as_slice() {
         [Effect::Create { ticket, .. }] => *ticket,
         other => panic!("{other:?}"),
     };
-    desk.tell(Message::Created(ticket, "work".into(), Ok(())));
-    assert_eq!(desk.model.open_session(), Some("work"));
+    desk.tell(Message::Created(ticket, here("work"), Ok(())));
+    assert_eq!(desk.model.open_session(), Some(&here("work")));
     desk.list(&[("main", "m"), ("work", "w")]);
-    assert_eq!(desk.model.open_session(), Some("work"));
+    assert_eq!(desk.model.open_session(), Some(&here("work")));
 
-    desk.model.create("late").unwrap();
+    desk.model.create(&Computer::This, "late").unwrap();
     let ticket = desk
         .take()
         .iter()
@@ -553,7 +566,7 @@ fn a_created_session_opens_once_and_a_doubtful_one_is_not_retried() {
         .unwrap();
     desk.tell(Message::Created(
         ticket,
-        "late".into(),
+        here("late"),
         Err(RunError::TimedOut.into()),
     ));
     let effects = desk.take();
@@ -571,10 +584,10 @@ fn chatting() -> (Desk, Ticket, Ticket) {
     desk.list(&[("api", "a"), ("docs", "d")]);
     desk.answer_reads("api", &layout("i", 1, 1));
     desk.answer_reads("docs", &layout("j", 1, 1));
-    desk.model.open("api", Place::Current);
+    desk.model.open(&here("api"), Place::Current);
     let terminal = desk.settle("api", &layout("i", 1, 1));
     desk.take();
-    desk.model.open_chat("docs", 2, 3);
+    desk.model.open_chat(&here("docs"), 2, 3);
     let chat = match desk.take().as_slice() {
         [Effect::OpenChat { ticket, target }] => {
             assert_eq!((target.instance.as_str(), target.pane), ("j", 3));
@@ -620,7 +633,13 @@ fn a_prompt_goes_out_once_and_only_to_an_agent_at_its_prompt() {
     desk.model.send(" go on ");
     desk.model.send(" go on ");
     let ticket = match desk.take().as_slice() {
-        [Effect::Send { ticket, prompt }] => {
+        [
+            Effect::Send {
+                ticket,
+                computer: Computer::This,
+                prompt,
+            },
+        ] => {
             assert_eq!(prompt.text, "go on");
             assert_eq!(
                 (prompt.session.as_str(), prompt.instance.as_str()),
@@ -660,7 +679,7 @@ fn going_to_the_agents_terminal_follows_a_moved_pane() {
     let mut moved = layout("j", 2, 1);
     let pane = moved.tabs[1].panes.pop().unwrap();
     moved.tabs[0].panes.push(pane);
-    desk.tell(Message::Read(990, "docs".into(), Ok(moved)));
+    desk.tell(Message::Read(990, here("docs"), Ok(moved)));
     desk.model.open_chat_terminal();
     assert!(desk.model.chat.is_none());
     let Terminal::Preparing(journey) = &desk.model.terminal else {
@@ -685,12 +704,20 @@ fn an_agent_event_in_the_chats_session_checks_the_conversation() {
         instance: None,
         agent: true,
     };
-    desk.tell(Message::Stream(watches["api"], "api".into(), changed()));
+    desk.tell(Message::Stream(
+        watches[&here("api")],
+        here("api"),
+        changed(),
+    ));
     assert!(
         !desk.take().contains(&Effect::CheckChat),
         "another session's agent"
     );
-    desk.tell(Message::Stream(watches["docs"], "docs".into(), changed()));
+    desk.tell(Message::Stream(
+        watches[&here("docs")],
+        here("docs"),
+        changed(),
+    ));
     assert!(desk.take().contains(&Effect::CheckChat));
 }
 
@@ -708,7 +735,7 @@ fn the_focused_pane_is_the_one_the_terminal_types_into() {
     });
     desk.answer_reads("api", &current);
     assert!(desk.model.focused().is_none(), "nothing is open");
-    desk.model.open("api", Place::Current);
+    desk.model.open(&here("api"), Place::Current);
     let (_, tab, pane) = desk.model.focused().unwrap();
     assert_eq!((tab, pane.id), (2, 2));
     assert!(pane.agent.is_some());
@@ -738,4 +765,374 @@ fn a_prompt_reports_its_outcome_after_its_chat_was_closed() {
         assert_eq!(cleared, accepted);
         assert_eq!(desk.model.remark().is_some(), !accepted);
     }
+}
+
+fn there() -> Computer {
+    remote("vvssh -p 2222 me@build").into()
+}
+
+fn remote(text: &str) -> Remote {
+    text.parse().unwrap()
+}
+
+fn failure(needs_user: bool) -> Disconnected {
+    Disconnected {
+        reason: "build does not answer".into(),
+        needs_user,
+        uncertain: false,
+    }
+}
+
+impl Desk {
+    /// The pending search on `computer`.
+    fn located(&mut self, computer: &Computer) -> Option<Ticket> {
+        let effects = self.take();
+        let found = effects.iter().find_map(|effect| match effect {
+            Effect::Locate {
+                ticket,
+                computer: asked,
+                ..
+            } if asked == computer => Some(*ticket),
+            _ => None,
+        });
+        self.effects = effects;
+        self.effects
+            .retain(|effect| !matches!(effect, Effect::Locate { .. }));
+        found
+    }
+
+    /// Answer the pending scan of `computer` with the session `api`, or with a failure.
+    fn scanned(&mut self, computer: &Computer, result: Result<(), Error>) {
+        let mut answered = false;
+        for effect in self.take() {
+            match effect {
+                Effect::Scan(ticket, asked) if asked == *computer => {
+                    let listed = Listed {
+                        name: "api".into(),
+                        nonce: "same everywhere".into(),
+                        vvmx: Some(31),
+                        responsive: true,
+                    };
+                    let inventory = Inventory {
+                        client_vvmx: Some(31),
+                        sessions: vec![listed],
+                    };
+                    self.tell(Message::Scanned(ticket, result.clone().map(|()| inventory)));
+                    answered = true;
+                }
+                other => self.effects.push(other),
+            }
+        }
+        assert!(answered, "a scan of {computer:?} is pending");
+        self.model.tick(self.now);
+    }
+
+    fn read(&mut self, session: &Address, layout: &Layout) -> usize {
+        let mut answered = 0;
+        for effect in self.take() {
+            match effect {
+                Effect::Read {
+                    ticket,
+                    session: asked,
+                } if asked == *session => {
+                    self.tell(Message::Read(ticket, asked, Ok(layout.clone())));
+                    answered += 1;
+                }
+                other => self.effects.push(other),
+            }
+        }
+        answered
+    }
+
+    /// Open a session as far as a terminal that takes input.
+    fn enter(&mut self, session: &Address, layout: &Layout) -> Ticket {
+        self.model.open(session, Place::Current);
+        self.read(session, layout);
+        let attached = |effect| match effect {
+            Effect::Attach {
+                ticket,
+                session: to,
+                ..
+            } => {
+                assert_eq!(to, *session);
+                Some(ticket)
+            }
+            _ => None,
+        };
+        let ticket = self.take().into_iter().find_map(attached).unwrap();
+        self.tell(Message::TerminalReady(ticket));
+        self.read(session, layout);
+        assert_eq!(self.model.typing_terminal(), Some(ticket));
+        ticket
+    }
+}
+
+/// This computer and a server, each with a session `api` whose identities and numbers are equal.
+fn networked() -> (Desk, Address, Address) {
+    let mut desk = Desk::new();
+    desk.scanned(&Computer::This, Ok(()));
+    desk.model
+        .connect(remote("vvssh -p 2222 me@build"), desk.now);
+    let ticket = desk.located(&there()).unwrap();
+    let found = Program {
+        computer: there(),
+        ..program()
+    };
+    desk.tell(Message::Located(ticket, Ok(found.clone())));
+    let effects = desk.take();
+    assert!(effects.contains(&Effect::Use(found)));
+    desk.effects = effects;
+    desk.scanned(&there(), Ok(()));
+    let near = here("api");
+    let far = Address::new(there(), "api");
+    desk.read(&near, &layout("i", 1, 1));
+    desk.read(&far, &layout("i", 1, 2));
+    desk.take();
+    (desk, near, far)
+}
+
+#[test]
+fn equal_names_and_numbers_on_two_computers_are_not_mixed_up() {
+    let (mut desk, near, far) = networked();
+    assert_eq!(desk.model.sessions.len(), 2);
+    let active = |desk: &Desk, session| {
+        let session: &Session = &desk.model.sessions[session];
+        session.layout.as_ref().unwrap().active_tab
+    };
+    assert_eq!(
+        (active(&desk, &near), active(&desk, &far)),
+        (Some(1), Some(2))
+    );
+
+    desk.enter(&far, &layout("i", 1, 2));
+    assert_eq!(desk.model.open_session(), Some(&far));
+    assert_eq!(desk.model.current_computer(), there());
+    desk.model.new_tab();
+    assert!(matches!(
+        desk.take().as_slice(),
+        [.., Effect::NewTab { session, .. }] if *session == far
+    ));
+    // The same pane of the same server identity is still another chat on another computer.
+    desk.model.open_chat(&near, 1, 1);
+    desk.model.open_chat(&far, 1, 1);
+    let chats = desk
+        .take()
+        .into_iter()
+        .filter_map(|effect| match effect {
+            Effect::OpenChat { target, .. } => Some(target.session),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(chats, [near, far]);
+}
+
+#[test]
+fn losing_a_server_keeps_its_rows_and_leaves_the_rest_alone() {
+    let (mut desk, near, far) = networked();
+    let terminal = desk.enter(&near, &layout("i", 1, 1));
+    desk.wait(SCAN_INTERVAL);
+    desk.scanned(&Computer::This, Ok(()));
+    desk.scanned(&there(), Err(Error::Disconnected(failure(false))));
+
+    let machine = desk.model.machine(&there()).unwrap();
+    assert!(machine.lost && !machine.is_connected());
+    assert!(desk.model.sessions[&far].stale && desk.model.sessions[&far].layout.is_some());
+    assert!(!desk.model.sessions[&near].stale);
+    assert_eq!(desk.model.typing_terminal(), Some(terminal));
+    assert_eq!(desk.model.current_computer(), Computer::This);
+    assert!(desk.model.create(&there(), "new").is_err());
+
+    // Nothing but the connection is tried meanwhile, less often each time.
+    let mut attempts = Vec::new();
+    desk.take();
+    for second in 1..=60 {
+        desk.wait(Duration::from_secs(1));
+        for effect in desk.take() {
+            match effect {
+                Effect::Scan(ticket, computer) if computer == there() => {
+                    attempts.push(second);
+                    let result = Err(Error::Disconnected(failure(false)));
+                    desk.tell(Message::Scanned(ticket, result));
+                }
+                Effect::Read { session, .. } | Effect::Watch { session, .. } => {
+                    assert_eq!(session, near);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(attempts, [5, 15, 35], "after 5, 10, 20 and then 40 seconds");
+
+    // Everything is read again once it is back, because anything may have happened.
+    desk.model.reconnect(&there(), desk.now);
+    desk.scanned(&there(), Ok(()));
+    assert!(desk.model.machine(&there()).unwrap().is_connected());
+    assert_eq!(desk.read(&far, &layout("i", 2, 1)), 1);
+    assert!(!desk.model.sessions[&far].stale);
+    assert!(
+        desk.take()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Watch { session, .. } if *session == far))
+    );
+}
+
+#[test]
+fn a_terminal_cut_off_from_its_server_says_so_and_waits_for_the_user() {
+    let (mut desk, _, far) = networked();
+    let terminal = desk.enter(&far, &layout("i", 1, 2));
+    desk.wait(SCAN_INTERVAL);
+    desk.scanned(&there(), Err(Error::Disconnected(failure(false))));
+    // It has a connection of its own, which may well have survived.
+    assert_eq!(desk.model.typing_terminal(), Some(terminal));
+    desk.tell(Message::TerminalClosed(terminal));
+    let Terminal::None(Some(notice)) = &desk.model.terminal else {
+        panic!("{:?}", desk.model.terminal);
+    };
+    assert!(notice.contains("connection was lost") && notice.contains("keeps running"));
+
+    desk.model.reconnect(&there(), desk.now);
+    desk.scanned(&there(), Ok(()));
+    desk.read(&far, &layout("i", 1, 2));
+    assert!(
+        !desk
+            .take()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Attach { .. })),
+        "somebody may be typing something else by now"
+    );
+}
+
+#[test]
+fn a_server_that_refuses_the_login_is_asked_again_only_by_the_user() {
+    let mut desk = Desk::new();
+    desk.model
+        .connect(remote("vvssh -p 2222 me@build"), desk.now);
+    let ticket = desk.located(&there()).unwrap();
+    let refused = Missing::Disconnected(failure(true));
+    desk.tell(Message::Located(ticket, Err(refused.clone())));
+    for _ in 0..10 {
+        desk.wait(MAX_RECONNECT);
+        desk.model.revisit(desk.now);
+        assert_eq!(desk.located(&there()), None);
+    }
+    desk.model.reconnect(&there(), desk.now);
+    let ticket = desk.located(&there()).unwrap();
+
+    // One that is only asleep is tried again without anybody's help.
+    let asleep = Missing::Disconnected(failure(false));
+    desk.tell(Message::Located(ticket, Err(asleep)));
+    desk.wait(MAX_RECONNECT);
+    let ticket = desk.located(&there()).unwrap();
+    desk.tell(Message::Located(ticket, Err(refused)));
+
+    // Being refused later, such as after its key changed, ends the attempts just as well.
+    let (mut desk, _, far) = networked();
+    desk.wait(SCAN_INTERVAL);
+    desk.scanned(&there(), Err(Error::Disconnected(failure(true))));
+    desk.take();
+    desk.wait(MAX_RECONNECT);
+    assert!(!desk.take().iter().any(|effect| matches!(
+        effect,
+        Effect::Scan(_, computer) | Effect::Locate { computer, .. } if *computer == there()
+    )));
+    assert!(desk.model.sessions[&far].stale);
+}
+
+#[test]
+fn removing_a_server_lets_go_of_everything_there_and_nothing_else() {
+    let (mut desk, near, far) = networked();
+    let terminal = desk.enter(&near, &layout("i", 1, 1));
+    // A trip to the server ends where it began.
+    desk.model.open(&far, Place::Current);
+    desk.model.disconnect(&there());
+    let effects = desk.take();
+    assert!(effects.contains(&Effect::Forget(there())));
+    assert!(!effects.contains(&Effect::CloseTerminal));
+    assert_eq!(desk.model.typing_terminal(), Some(terminal));
+    assert_eq!(desk.model.sessions.keys().collect::<Vec<_>>(), [&near]);
+    assert_eq!(desk.model.machines.len(), 1);
+
+    let (mut desk, near, far) = networked();
+    desk.enter(&far, &layout("i", 1, 2));
+    desk.model.open_chat(&far, 1, 1);
+    desk.model.disconnect(&there());
+    let effects = desk.take();
+    assert!(effects.contains(&Effect::CloseChat) && effects.contains(&Effect::CloseTerminal));
+    assert_eq!(desk.model.terminal, Terminal::None(None));
+    assert!(desk.model.chat.is_none());
+
+    // On the way from the server to this computer, only the terminal has to go.
+    let (mut desk, ..) = networked();
+    let old = desk.enter(&far, &layout("i", 1, 2));
+    desk.model.open(&near, Place::Current);
+    desk.model.disconnect(&there());
+    assert!(desk.take().contains(&Effect::CloseTerminal));
+    desk.tell(Message::TerminalClosed(old));
+    desk.read(&near, &layout("i", 1, 1));
+    assert!(
+        desk.take()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Attach { session, .. } if *session == near))
+    );
+
+    // This computer stays.
+    desk.model.disconnect(&Computer::This);
+    assert_eq!(desk.model.machines.len(), 1);
+}
+
+#[test]
+fn adding_a_server_again_replaces_what_was_said_about_it() {
+    let (mut desk, near, _) = networked();
+    let better = remote("ssh -p 2222 me@build /opt/vvmux");
+    desk.model.connect(better.clone(), desk.now);
+    assert_eq!(desk.model.remotes().collect::<Vec<_>>(), [&better]);
+    assert_eq!(desk.model.sessions.keys().collect::<Vec<_>>(), [&near]);
+    let effects = desk.take();
+    let forgotten = effects
+        .iter()
+        .position(|effect| *effect == Effect::Forget(there()))
+        .unwrap();
+    let searched = effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Locate { computer, .. } if *computer == better.clone().into()))
+        .unwrap();
+    assert!(forgotten < searched);
+    desk.model.connect(remote("other"), desk.now);
+    assert_eq!(desk.model.remotes().count(), 2);
+}
+
+#[test]
+fn few_enough_streams_leave_room_on_a_shared_connection() {
+    let (mut desk, ..) = networked();
+    desk.wait(SCAN_INTERVAL);
+    let ticket = desk
+        .take()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Scan(ticket, computer) if computer == there() => Some(ticket),
+            _ => None,
+        })
+        .unwrap();
+    let sessions = (0..20)
+        .map(|number| Listed {
+            name: format!("s{number}"),
+            nonce: "n".into(),
+            vvmx: Some(31),
+            responsive: true,
+        })
+        .collect();
+    let inventory = Inventory {
+        client_vvmx: Some(31),
+        sessions,
+    };
+    desk.tell(Message::Scanned(ticket, Ok(inventory)));
+    desk.model.tick(desk.now);
+    let watched = desk
+        .take()
+        .iter()
+        .filter(
+            |effect| matches!(effect, Effect::Watch { session, .. } if session.computer == there()),
+        )
+        .count();
+    assert_eq!(watched, MAX_REMOTE_STREAMS);
 }

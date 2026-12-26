@@ -6,6 +6,8 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use super::remote::Reader;
+
 /// Longest line parsed. Lines holding pasted images can be several megabytes; the few that are
 /// larger are skipped rather than held in memory.
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -24,9 +26,7 @@ pub(super) enum Progress {
 /// A position in a file that other programs append to.
 #[derive(Debug)]
 pub(super) struct Tail {
-    path: PathBuf,
-    file: File,
-    identity: Identity,
+    origin: Origin,
     /// Where reading started. Anything before it was left out.
     start: u64,
     /// Where the next read continues.
@@ -38,7 +38,24 @@ pub(super) struct Tail {
     skipping: bool,
 }
 
+/// Where the content comes from.
+#[derive(Debug)]
+enum Origin {
+    Here {
+        path: PathBuf,
+        file: File,
+        identity: Identity,
+    },
+    There(Reader),
+}
+
 impl Tail {
+    /// Read the last `window` bytes of a file on another computer, and whatever follows.
+    pub(super) fn open_there(mut reader: Reader, window: u64) -> io::Result<Self> {
+        let start = reader.open(window)?;
+        Ok(Self::starting_at(start, Origin::There(reader)))
+    }
+
     /// Open `path` to read its last `window` bytes and whatever follows.
     ///
     /// Only a regular file owned by this user is accepted.
@@ -58,15 +75,22 @@ impl Tail {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
         let start = metadata.len().saturating_sub(window);
-        Ok(Self {
+        let origin = Origin::Here {
             path: path.to_owned(),
             identity: Identity::of(&metadata),
             file,
+        };
+        Ok(Self::starting_at(start, origin))
+    }
+
+    fn starting_at(start: u64, origin: Origin) -> Self {
+        Self {
+            origin,
             start,
             offset: start,
             partial: Vec::new(),
             skipping: start > 0,
-        })
+        }
     }
 
     /// Whether the file has content before the part that was read.
@@ -75,24 +99,47 @@ impl Tail {
     }
 
     /// Deliver every line completed since the last call, with the offset where it begins.
+    ///
+    /// # Errors
+    ///
+    /// An error of the kind `NotConnected` says nothing about the file: another try may succeed.
     pub(super) fn poll(&mut self, deliver: &mut impl FnMut(u64, &[u8])) -> io::Result<Progress> {
-        let current = self.path.symlink_metadata()?;
-        if Identity::of(&current) != self.identity || current.len() < self.offset {
-            return Ok(Progress::Replaced);
+        if let Origin::Here {
+            path,
+            file,
+            identity,
+        } = &mut self.origin
+        {
+            let current = path.symlink_metadata()?;
+            if Identity::of(&current) != *identity || current.len() < self.offset {
+                return Ok(Progress::Replaced);
+            }
+            if current.len() == self.offset {
+                return Ok(Progress::Same);
+            }
+            file.seek(SeekFrom::Start(self.offset))?;
         }
-        if current.len() == self.offset {
-            return Ok(Progress::Same);
-        }
-        self.file.seek(SeekFrom::Start(self.offset))?;
-        let mut chunk = vec![0; CHUNK_BYTES];
         loop {
-            let read = match self.file.read(&mut chunk) {
-                Ok(0) => return Ok(Progress::Same),
-                Ok(read) => read,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+            let (bytes, finished) = match &mut self.origin {
+                Origin::Here { file, .. } => {
+                    let mut chunk = vec![0; CHUNK_BYTES];
+                    let read = match file.read(&mut chunk) {
+                        Ok(read) => read,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error),
+                    };
+                    chunk.truncate(read);
+                    (chunk, read == 0)
+                }
+                Origin::There(reader) => match reader.read(self.offset)? {
+                    Some(part) => part,
+                    None => return Ok(Progress::Replaced),
+                },
             };
-            self.accept(&chunk[..read], deliver);
+            self.accept(&bytes, deliver);
+            if finished {
+                return Ok(Progress::Same);
+            }
         }
     }
 

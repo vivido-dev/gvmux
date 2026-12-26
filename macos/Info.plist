@@ -30,6 +30,8 @@
     <string>A program in a vvmux session would like to control another app.</string>
     <key>NSCameraUsageDescription</key>
     <string>A program in a vvmux session would like to use the camera.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>gvmux connects to the servers you add. Programs in a vvmux session may use the network as well.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>A program in a vvmux session would like to use the microphone.</string>
 </dict>

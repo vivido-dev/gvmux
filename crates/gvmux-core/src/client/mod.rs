@@ -6,6 +6,7 @@
 // Rust guideline compliant 2026-10-07
 
 use std::fmt;
+use std::process::Command;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -13,12 +14,14 @@ use serde_json::Value;
 pub mod exe;
 pub mod plan;
 pub mod process;
+pub mod ssh;
 pub mod stream;
 pub mod wire;
 
 use exe::Program;
 use plan::{Failure, Place, Plan};
-use process::{Cancel, RunError};
+use process::{Cancel, Finished, RunError};
+use ssh::Disconnected;
 use wire::{AgentStatus, Conversation, Inventory, Layout};
 
 /// Longest a scan of every session may take. `vvmux` probes them one by one, allowing 500 ms
@@ -43,6 +46,8 @@ pub enum Error {
         /// Whether the operation may have taken effect anyway.
         uncertain: bool,
     },
+    /// The connection to the other computer failed.
+    Disconnected(Disconnected),
     /// The session did not accept the connection, so nothing was asked of it.
     Unreachable,
     /// The session answered, and declined.
@@ -57,6 +62,7 @@ impl Error {
     pub fn is_uncertain(&self) -> bool {
         match self {
             Self::Command { uncertain, .. } => *uncertain,
+            Self::Disconnected(failure) => failure.uncertain,
             Self::Declined(failure) => *failure == Failure::Garbled,
             Self::Unreachable | Self::Unsupported => false,
         }
@@ -82,6 +88,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Command { reason, .. } => f.write_str(reason),
+            Self::Disconnected(failure) => failure.fmt(f),
             Self::Unreachable => f.write_str("The session is not answering"),
             Self::Declined(failure) => failure.fmt(f),
             Self::Unsupported => {
@@ -93,15 +100,14 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// List every session on this machine.
+/// List every session on the program's computer.
 ///
 /// # Errors
 ///
 /// Returns an error when the scan failed, which says nothing about whether sessions exist.
 pub fn inventory(program: &Program, cancel: &Cancel) -> Result<Inventory, Error> {
-    let mut command = program.command();
-    command.args(["list", "--json"]);
-    let finished = process::run(command, None, INVENTORY_TIMEOUT, cancel)?;
+    let command = program.command(&["list", "--json"]);
+    let finished = run(program, command, None, INVENTORY_TIMEOUT, cancel)?;
     if !finished.status.success() {
         return Err(Error::Command {
             reason: "vvmux could not list its sessions".into(),
@@ -153,14 +159,14 @@ pub fn new_tab(program: &Program, session: &str, instance: &str) -> Result<(), E
 ///
 /// Returns why the server did not start, or that the outcome is unknown.
 pub fn create(program: &Program, session: &str) -> Result<(), Error> {
-    let mut command = program.command();
     // One argument, so that a name starting with a hyphen stays a name.
-    command.args(["new", "-d", &format!("--session={session}")]);
+    let name = format!("--session={session}");
+    let mut command = program.starting_command(&["new", "-d", &name]);
     if let Some(home) = home::home_dir() {
         // An app opened from Finder runs in the root directory, which is nobody's workspace.
         command.current_dir(home);
     }
-    let finished = process::run(command, None, CREATE_TIMEOUT, &Cancel::default())?;
+    let finished = run(program, command, None, CREATE_TIMEOUT, &Cancel::default())?;
     if finished.status.success() {
         Ok(())
     } else {
@@ -347,6 +353,21 @@ pub fn reply(
     .map(drop)
 }
 
+/// Run a command of `program`, telling its own failures from those of the connection.
+fn run(
+    program: &Program,
+    command: Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    cancel: &Cancel,
+) -> Result<Finished, Error> {
+    let finished = process::run(command, input, program.allow(timeout), cancel)?;
+    match program.disconnected(&finished) {
+        Some(failure) => Err(Error::Disconnected(failure)),
+        None => Ok(finished),
+    }
+}
+
 fn run_plan(
     program: &Program,
     session: &str,
@@ -354,9 +375,8 @@ fn run_plan(
     timeout: Duration,
     cancel: &Cancel,
 ) -> Result<Vec<Value>, Error> {
-    let mut command = program.command();
-    command.args(["msg", &format!("--target={session}"), "run-plan"]);
-    let finished = process::run(command, Some(plan.to_bytes()), timeout, cancel)?;
+    let command = program.command(&["msg", &format!("--target={session}"), "run-plan"]);
+    let finished = run(program, command, Some(plan.to_bytes()), timeout, cancel)?;
     // The first record is printed before any step runs, so its absence means nothing was asked.
     if finished.stdout.is_empty() && !finished.status.success() {
         return Err(Error::Unreachable);

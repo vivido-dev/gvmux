@@ -16,8 +16,9 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use crate::chat::{self, Absent};
 use crate::client::exe::Missing;
 use crate::client::plan::Place;
+use crate::client::ssh::{Computer, Remote};
 use crate::client::wire::AgentStatus;
-use crate::model::{Model, Readiness, Selection, Target, Terminal};
+use crate::model::{Address, Machine, Model, Readiness, Selection, Target, Terminal};
 
 pub mod conversation;
 pub mod field;
@@ -62,16 +63,18 @@ pub enum Action {
     /// Go to a place in a session.
     Open {
         /// The session.
-        session: String,
+        session: Address,
         /// Where in it.
         place: Place,
     },
     /// Show or hide a session's tabs.
-    Toggle(String),
+    Toggle(Address),
+    /// Show or hide a computer's sessions.
+    ToggleComputer(Computer),
     /// Read an agent's conversation.
     OpenChat {
         /// The session.
-        session: String,
+        session: Address,
         /// The agent's tab.
         tab: u64,
         /// The agent's pane.
@@ -87,12 +90,22 @@ pub enum Action {
     Cancel,
     /// Close the terminal and keep the session.
     Detach,
-    /// Ask for the name of a new session.
+    /// Ask for the name of a new session on the computer in use.
     NameSession,
+    /// Ask for the name of a new session on this computer.
+    NameSessionOn(Computer),
     /// Create the session named in the field.
     CreateSession,
-    /// Leave the name field.
-    DismissName,
+    /// Ask how to reach another computer.
+    NameServer,
+    /// Connect to what is in the field.
+    Connect,
+    /// Leave the form.
+    DismissForm,
+    /// Try again to reach a computer.
+    Reconnect(Computer),
+    /// Take a computer off the list.
+    Disconnect(Computer),
     /// Open a tab in the open session.
     NewTab,
     /// Look for sessions now.
@@ -134,6 +147,8 @@ pub enum Request {
     Locate,
     /// Open mobile device management on this computer.
     MobileDevices,
+    /// Keep the list of computers for the next time.
+    Remember,
     /// Put text on the clipboard.
     Copy(String),
     /// Let the pointer move the window.
@@ -151,8 +166,8 @@ pub enum Focus {
     List,
     /// The filter.
     Filter,
-    /// The name of a new session.
-    Name,
+    /// The form for a new session or server.
+    Form,
     /// The composer.
     Composer,
 }
@@ -194,9 +209,9 @@ pub struct Interface {
     /// Whether the sidebar is shown.
     pub sidebar_shown: bool,
     filter: Field,
-    name: Field,
-    naming: bool,
-    name_error: Option<String>,
+    form: Option<Form>,
+    entry: Field,
+    entry_error: Option<String>,
     composer: Field,
     /// Unsent prompts of the chats that are not open.
     drafts: BTreeMap<Target, String>,
@@ -212,6 +227,15 @@ pub struct Interface {
     pointer: Option<Point>,
     dragging: Option<Drag>,
     waiting_since: Option<Instant>,
+}
+
+/// What the form in the sidebar asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Form {
+    /// The name of a new session on this computer.
+    Session(Computer),
+    /// How to reach another computer.
+    Server,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -238,9 +262,9 @@ impl Interface {
             sidebar_width: SIDEBAR_WIDTH,
             sidebar_shown: true,
             filter: Field::new(TEXT, false),
-            name: Field::new(TEXT, false),
-            naming: false,
-            name_error: None,
+            form: None,
+            entry: Field::new(TEXT, false),
+            entry_error: None,
             composer: Field::new(14.0, true),
             drafts: BTreeMap::new(),
             chatting: None,
@@ -285,7 +309,7 @@ impl Interface {
             Action::OpenTab(index) => {
                 let place = model
                     .open_session()
-                    .and_then(|name| Some((name.to_owned(), model.sessions.get(name)?)))
+                    .and_then(|name| Some((name.clone(), model.sessions.get(name)?)))
                     .and_then(|(name, session)| {
                         Some((name, session.layout.as_ref()?.tabs.get(index)?.id))
                     });
@@ -295,6 +319,7 @@ impl Interface {
                 }
             }
             Action::Toggle(session) => model.toggle(&session),
+            Action::ToggleComputer(computer) => model.toggle_machine(&computer),
             Action::OpenChat { session, tab, pane } => {
                 model.open_chat(&session, tab, pane);
                 self.focus = Focus::Composer;
@@ -314,22 +339,59 @@ impl Interface {
                 model.detach();
             }
             Action::NameSession => {
-                self.sidebar_shown = true;
-                self.naming = true;
-                self.name_error = None;
-                self.focus = Focus::Name;
-                self.name.set_text(&mut self.text, &model.suggested_name());
+                let computer = model.current_computer();
+                return self.act(Action::NameSessionOn(computer), model, now);
             }
-            Action::CreateSession => match model.create(self.name.text().trim()) {
-                Ok(()) => {
-                    self.naming = false;
-                    self.focus = Focus::Terminal;
+            Action::NameSessionOn(computer) => {
+                let name = model.suggested_name(&computer);
+                self.open_form(Form::Session(computer), &name);
+            }
+            Action::NameServer => {
+                // What was entered last may only lack the path of the right program.
+                let incomplete = model.machines.iter().rev().find_map(|machine| {
+                    let fixable = matches!(
+                        machine.selection,
+                        Selection::Missing(
+                            Missing::NotFound | Missing::TooOld { .. } | Missing::Unusable(_)
+                        )
+                    );
+                    machine.computer.remote().filter(|_| fixable)
+                });
+                let text = incomplete.map(Remote::to_string).unwrap_or_default();
+                self.open_form(Form::Server, &text);
+            }
+            Action::CreateSession => {
+                let Some(Form::Session(computer)) = &self.form else {
+                    return None;
+                };
+                match model.create(computer, self.entry.text().trim()) {
+                    Ok(()) => {
+                        self.form = None;
+                        self.focus = Focus::Terminal;
+                    }
+                    Err(problem) => self.entry_error = Some(problem),
                 }
-                Err(problem) => self.name_error = Some(problem),
+            }
+            Action::Connect => match self.entry.text().parse::<Remote>() {
+                Ok(remote) => {
+                    self.form = None;
+                    self.focus = Focus::List;
+                    model.connect(remote, now);
+                    return Some(Request::Remember);
+                }
+                Err(problem) => self.entry_error = Some(problem.to_string()),
             },
-            Action::DismissName => {
-                self.naming = false;
+            Action::DismissForm => {
+                self.form = None;
                 self.focus = Focus::List;
+            }
+            Action::Reconnect(computer) => model.reconnect(&computer, now),
+            Action::Disconnect(computer) => {
+                if self.form == Some(Form::Session(computer.clone())) {
+                    self.form = None;
+                }
+                model.disconnect(&computer);
+                return Some(Request::Remember);
             }
             Action::NewTab => model.new_tab(),
             Action::Refresh => model.refresh(now),
@@ -367,6 +429,14 @@ impl Interface {
             Action::GrabWindow => return Some(Request::MoveWindow),
         }
         None
+    }
+
+    fn open_form(&mut self, form: Form, text: &str) {
+        self.sidebar_shown = true;
+        self.form = Some(form);
+        self.entry_error = None;
+        self.focus = Focus::Form;
+        self.entry.set_text(&mut self.text, text);
     }
 
     fn switch_view(&mut self, model: &mut Model, now: Instant) -> Option<Request> {
@@ -410,13 +480,13 @@ impl Interface {
     /// Whether pasted and typed text goes to a field of this window.
     #[must_use]
     pub fn has_field(&self) -> bool {
-        matches!(self.focus, Focus::Filter | Focus::Name | Focus::Composer)
+        matches!(self.focus, Focus::Filter | Focus::Form | Focus::Composer)
     }
 
     fn field(&mut self, focus: Focus) -> Option<&mut Field> {
         match focus {
             Focus::Filter => Some(&mut self.filter),
-            Focus::Name => Some(&mut self.name),
+            Focus::Form => Some(&mut self.entry),
             Focus::Composer => Some(&mut self.composer),
             Focus::Terminal | Focus::List => None,
         }
@@ -435,14 +505,14 @@ impl Interface {
             .is_some_and(|chat| chat.readiness() == Readiness::Sending);
         let field = match self.focus {
             Focus::Filter => &mut self.filter,
-            Focus::Name => &mut self.name,
+            Focus::Form => &mut self.entry,
             Focus::Composer if model.chat.is_some() && !sending => &mut self.composer,
             _ => return None,
         };
         let result = act(field, &mut self.text);
         match self.focus {
             Focus::Filter => self.list_scroll = 0.0,
-            Focus::Name => self.name_error = None,
+            Focus::Form => self.entry_error = None,
             _ => {}
         }
         Some(result)
@@ -486,6 +556,7 @@ impl Interface {
         let shift = modifiers.shift_key();
         match key.to_lowercase().as_str() {
             "n" if !shift => Some(Action::NameSession),
+            "k" if shift => Some(Action::NameServer),
             "t" if !shift => Some(Action::NewTab),
             "j" if !shift => Some(Action::SwitchView),
             "b" if shift => Some(Action::ToggleSidebar),
@@ -534,14 +605,17 @@ impl Interface {
                     return None;
                 }
                 match focus {
-                    Focus::Name => Some(Action::CreateSession),
+                    Focus::Form => Some(match self.form {
+                        Some(Form::Server) => Action::Connect,
+                        _ => Action::CreateSession,
+                    }),
                     Focus::Composer => Some(Action::Send),
                     _ => {
                         // The first match is what the filter was typed for.
                         let row = self
                             .rows(model)
                             .into_iter()
-                            .find(|row| !matches!(row.level, Level::Session { .. }))
+                            .find(|row| matches!(row.key, RowKey::Place(..)))
                             .or_else(|| self.rows(model).into_iter().next())?;
                         Self::activate(row)
                     }
@@ -552,7 +626,7 @@ impl Interface {
 
     fn escape(&mut self, model: &Model) -> Option<Action> {
         match self.focus {
-            Focus::Name => Some(Action::DismissName),
+            Focus::Form => Some(Action::DismissForm),
             Focus::Filter if !self.filter.is_empty() => Some(Action::ClearFilter),
             Focus::Filter | Focus::List => {
                 self.focus = Focus::Terminal;
@@ -580,31 +654,39 @@ impl Interface {
             NamedKey::ArrowLeft | NamedKey::ArrowRight => {
                 let cursor = self.cursor.clone()?;
                 let unfold = *key == NamedKey::ArrowRight;
-                let expanded = model.sessions.get(&cursor.session)?.expanded;
-                if cursor.place.is_some() && !unfold {
-                    self.cursor = Some(RowKey {
-                        place: None,
-                        ..cursor
-                    });
-                    self.reveal_cursor = true;
-                } else if cursor.place.is_none() && expanded != unfold {
-                    return Some(Action::Toggle(cursor.session));
-                } else if unfold {
+                let (above, fold, expanded) = match cursor {
+                    RowKey::Place(session, _) => (Some(RowKey::Session(session)), None, true),
+                    RowKey::Session(session) => (
+                        (model.machines.len() > 1)
+                            .then(|| RowKey::Computer(session.computer.clone())),
+                        Some(Action::Toggle(session.clone())),
+                        model.sessions.get(&session)?.expanded,
+                    ),
+                    RowKey::Computer(computer) => (
+                        None,
+                        Some(Action::ToggleComputer(computer.clone())),
+                        model.machine(&computer)?.expanded,
+                    ),
+                };
+                if expanded != unfold && fold.is_some() {
+                    return fold;
+                }
+                if unfold {
                     self.move_cursor(model, 1);
+                } else if above.is_some() {
+                    self.cursor = above;
+                    self.reveal_cursor = true;
                 }
             }
             NamedKey::Enter | NamedKey::Space => {
                 let cursor = self.cursor.clone()?;
-                let row = self
-                    .rows(model)
-                    .into_iter()
-                    .find(|row| row.key() == cursor)?;
+                let row = self.rows(model).into_iter().find(|row| row.key == cursor)?;
                 if *key == NamedKey::Enter {
                     return Self::activate(row);
                 }
                 let agent = row.agent.filter(|agent| agent.readable)?;
                 return Some(Action::OpenChat {
-                    session: row.session,
+                    session: row.key.session()?.clone(),
                     tab: agent.tab,
                     pane: agent.pane,
                 });
@@ -615,10 +697,17 @@ impl Interface {
     }
 
     fn activate(row: Row) -> Option<Action> {
-        Some(Action::Open {
-            session: row.session,
-            place: row.place?,
-        })
+        match (row.key, row.level) {
+            (RowKey::Computer(computer), Level::Computer { connected, .. }) => Some(if connected {
+                Action::ToggleComputer(computer)
+            } else {
+                Action::Reconnect(computer)
+            }),
+            (key, _) => Some(Action::Open {
+                session: key.session()?.clone(),
+                place: row.place?,
+            }),
+        }
     }
 
     /// Move the keyboard's row, starting from where the terminal is.
@@ -631,12 +720,12 @@ impl Interface {
         let current = self
             .cursor
             .as_ref()
-            .and_then(|cursor| rows.iter().position(|row| row.key() == *cursor));
+            .and_then(|cursor| rows.iter().position(|row| row.key == *cursor));
         let index = match current {
             Some(index) => index.saturating_add_signed(step).min(rows.len() - 1),
             None => rows.iter().position(|row| row.current).unwrap_or(0),
         };
-        self.cursor = Some(rows[index].key());
+        self.cursor = Some(rows[index].key.clone());
         self.reveal_cursor = true;
     }
 
@@ -681,7 +770,7 @@ impl Interface {
                     let (x, y) = (point.x - area.x0, point.y - area.y0);
                     let field = match focus {
                         Focus::Filter => &mut self.filter,
-                        Focus::Name => &mut self.name,
+                        Focus::Form => &mut self.entry,
                         _ => &mut self.composer,
                     };
                     field.point(&mut self.text, x, y, true);
@@ -1003,8 +1092,8 @@ impl Interface {
         let inner = Rect::new(area.x0 + 10.0, BAR_HEIGHT, area.x1 - 10.0, area.y1);
         let mut y = inner.y0;
         let mut caret = None;
-        if self.naming {
-            let (bottom, typed) = self.paint_name(painter, inner, y, model);
+        if let Some(form) = self.form.clone() {
+            let (bottom, typed) = self.paint_form(painter, inner, y, model, &form);
             y = bottom;
             caret = typed;
         }
@@ -1040,7 +1129,7 @@ impl Interface {
         self.fields.push((focus, area));
         let field = match focus {
             Focus::Filter => &mut self.filter,
-            Focus::Name => &mut self.name,
+            Focus::Form => &mut self.entry,
             _ => &mut self.composer,
         };
         let caret = field.paint(
@@ -1076,17 +1165,38 @@ impl Interface {
         caret
     }
 
-    fn paint_name(
+    fn paint_form(
         &mut self,
         painter: &mut Painter<'_>,
         inner: Rect,
         top: f64,
         model: &Model,
+        form: &Form,
     ) -> (f64, Option<Rect>) {
         let theme = painter.theme;
         let mut y = top + 4.0;
+        let (title, placeholder, hint, label, action) = match form {
+            Form::Session(computer) => {
+                let title = if model.machines.len() > 1 {
+                    format!("New session on {}", sidebar::computer_label(computer))
+                } else {
+                    "New session".to_owned()
+                };
+                (title, "Name", None, "Create", Action::CreateSession)
+            }
+            Form::Server => (
+                "Connect to a server".to_owned(),
+                "vvssh -p 22 me@server",
+                Some(
+                    "An address or a name from your SSH configuration. The login must work \
+                     without a password.",
+                ),
+                "Connect",
+                Action::Connect,
+            ),
+        };
         painter.label(
-            "New session",
+            &title,
             Style::plain(TEXT, theme.text).strong(),
             inner.x0 + 2.0,
             y + 9.0,
@@ -1100,30 +1210,30 @@ impl Interface {
             frame.x1 - 10.0,
             frame.y1 - 4.5,
         );
-        let caret = self.paint_field(painter, Focus::Name, frame, area, "Name");
+        let caret = self.paint_field(painter, Focus::Form, frame, area, placeholder);
         y = frame.y1 + 6.0;
-        if let Some(problem) = &self.name_error {
-            let shaped = painter.text.paragraph(
-                problem,
-                &[],
-                Style::plain(SMALL, theme.danger),
-                inner.width(),
-            );
+        let problem = (self.entry_error.as_deref()).map(|text| (text, theme.danger));
+        if let Some((text, ink)) = problem.or(hint.map(|text| (text, theme.muted))) {
+            let style = Style::plain(SMALL, ink);
+            let shaped = painter
+                .text
+                .paragraph(text, &[], style, inner.width() - 2.0);
             text::draw(painter.scene, &shaped, inner.x0 + 2.0, y);
             y += f64::from(shaped.height()) + 6.0;
         }
-        let main = if model.creating.is_some() || self.name.is_empty() {
+        let busy = *form != Form::Server && model.creating.is_some();
+        let main = if busy || self.entry.is_empty() {
             Emphasis::Disabled
         } else {
             Emphasis::Main
         };
-        let button = painter.button("Create", main, inner.x0, y, Action::CreateSession);
+        let button = painter.button(label, main, inner.x0, y, action);
         painter.button(
             "Cancel",
             Emphasis::Plain,
             button.x1 + 8.0,
             y,
-            Action::DismissName,
+            Action::DismissForm,
         );
         (y + BUTTON_HEIGHT + 16.0, caret)
     }
@@ -1132,7 +1242,7 @@ impl Interface {
     fn paint_footer(painter: &mut Painter<'_>, inner: Rect, model: &Model) -> f64 {
         let theme = painter.theme;
         let middle = inner.y1 - 20.0;
-        let (label, ink) = match &model.selection {
+        let (label, ink) = match &model.this_machine().selection {
             Selection::Searching => ("Looking for vvmux…".to_owned(), theme.muted),
             Selection::Missing(_) => ("No usable vvmux".to_owned(), theme.danger),
             Selection::Ready(program) => (format!("vvmux {}", program.version), theme.muted),
@@ -1160,27 +1270,31 @@ impl Interface {
             theme.muted,
             Action::Refresh,
         );
-        let mobile = Rect::new(row.x0, middle - 41.0, inner.x1, middle - 15.0);
-        if painter.hovers(mobile) {
-            painter.fill(mobile, RADIUS, theme.hover);
+        let mut middle = middle;
+        for (label, action) in [
+            ("Mobile devices…", Action::MobileDevices),
+            ("Connect to a server…", Action::NameServer),
+        ] {
+            middle -= 28.0;
+            let row = Rect::new(row.x0, middle - 13.0, inner.x1, middle + 13.0);
+            if painter.hovers(row) {
+                painter.fill(row, RADIUS, theme.hover);
+            }
+            let style = Style::plain(SMALL, theme.accent);
+            painter.label(label, style, inner.x0 + 4.0, middle, row.width() - 8.0);
+            painter.hit(row, action);
         }
-        painter.label(
-            "Mobile devices…",
-            Style::plain(SMALL, theme.accent),
-            inner.x0 + 4.0,
-            middle - 28.0,
-            mobile.width() - 8.0,
-        );
-        painter.hit(mobile, Action::MobileDevices);
-        let mut top = middle - 48.0;
+        let mut top = middle - 20.0;
         let creating = model
             .creating
             .as_ref()
-            .map(|name| format!("Creating “{name}”…"));
-        let stale = model
-            .scan_error
-            .as_ref()
-            .map(|error| format!("The list may be out of date. {error}"));
+            .map(|session| format!("Creating {session}…"));
+        // The server added last is the one the user is most likely to be waiting for.
+        let trouble = model.machines.iter().rev().find_map(sidebar::trouble);
+        let stale = trouble.or_else(|| {
+            let error = model.this_machine().scan_error.as_ref()?;
+            Some(format!("The list may be out of date. {error}"))
+        });
         let note = model
             .remark()
             .map(|remark| (remark.to_owned(), theme.warning))
@@ -1215,7 +1329,7 @@ impl Interface {
         if rows.is_empty() {
             let text = if !self.filter.is_empty() {
                 "No matches"
-            } else if model.scanned && matches!(model.selection, Selection::Ready(_)) {
+            } else if model.this_machine().scanned && model.this_machine().is_connected() {
                 "No sessions"
             } else {
                 ""
@@ -1231,7 +1345,7 @@ impl Interface {
         let height = rows.len() as f64 * ROW_HEIGHT + 8.0;
         if std::mem::take(&mut self.reveal_cursor)
             && let Some(cursor) = &self.cursor
-            && let Some(index) = rows.iter().position(|row| row.key() == *cursor)
+            && let Some(index) = rows.iter().position(|row| row.key == *cursor)
         {
             let top = index as f64 * ROW_HEIGHT;
             self.list_scroll = self
@@ -1258,7 +1372,7 @@ impl Interface {
         let theme = painter.theme;
         let middle = frame.center().y;
         let chatting = model.chat.as_ref().is_some_and(|chat| {
-            chat.target.session == row.session
+            Some(&chat.target.session) == row.key.session()
                 && row
                     .agent
                     .as_ref()
@@ -1267,21 +1381,15 @@ impl Interface {
         let hovered = painter.hovers(frame);
         if chatting || (row.current && model.chat.is_none()) {
             painter.fill(frame, RADIUS, theme.selected);
-        } else if hovered && row.place.is_some() {
+        } else if hovered && (row.place.is_some() || matches!(row.level, Level::Computer { .. })) {
             painter.fill(frame, RADIUS, theme.hover);
         }
-        let cursor = self.focus == Focus::List && self.cursor.as_ref() == Some(&row.key());
+        let cursor = self.focus == Focus::List && self.cursor.as_ref() == Some(&row.key);
         if cursor {
             painter.outline(frame, RADIUS, 1.5, theme.accent);
         }
-        if let Some(place) = row.place {
-            painter.hit(
-                frame,
-                Action::Open {
-                    session: row.session.clone(),
-                    place,
-                },
-            );
+        if let Some(action) = Self::activate(row.clone()) {
+            painter.hit(frame, action);
         }
 
         let mut left;
@@ -1293,13 +1401,43 @@ impl Interface {
         };
         let mut style = Style::plain(TEXT, ink);
         match row.level {
+            Level::Computer {
+                expanded,
+                connected,
+            } => {
+                style = Style::plain(SMALL, theme.muted).strong();
+                let icon = if expanded { Icon::Down } else { Icon::Right };
+                painter.icon(icon, Point::new(frame.x0 + 11.0, middle), theme.muted);
+                left = frame.x0 + 24.0;
+                if let RowKey::Computer(computer) = &row.key {
+                    let arrow = Rect::new(frame.x0, frame.y0, frame.x0 + 22.0, frame.y1);
+                    painter.hit(arrow, Action::ToggleComputer(computer.clone()));
+                    let removable = computer.remote().is_some();
+                    for (icon, offered, action) in [
+                        (
+                            Icon::Plus,
+                            connected,
+                            Action::NameSessionOn(computer.clone()),
+                        ),
+                        (Icon::Cross, removable, Action::Disconnect(computer.clone())),
+                    ] {
+                        if offered && (hovered || cursor) {
+                            let center = Point::new(right - 7.0, middle);
+                            painter.icon_button(icon, center, theme.muted, action);
+                            right -= 24.0;
+                        }
+                    }
+                }
+            }
             Level::Session { expanded } => {
                 style = style.strong();
                 let arrow = Rect::new(frame.x0, frame.y0, frame.x0 + 22.0, frame.y1);
                 if let Some(expanded) = expanded {
                     let icon = if expanded { Icon::Down } else { Icon::Right };
                     painter.icon(icon, Point::new(frame.x0 + 11.0, middle), theme.muted);
-                    painter.hit(arrow, Action::Toggle(row.session.clone()));
+                    if let Some(session) = row.key.session() {
+                        painter.hit(arrow, Action::Toggle(session.clone()));
+                    }
                 }
                 left = frame.x0 + 24.0;
             }
@@ -1317,14 +1455,17 @@ impl Interface {
         if let Some(agent) = &row.agent {
             painter.status(agent.status, Point::new(left + 6.0, middle));
             left += 18.0;
-            if agent.readable && (hovered || cursor || chatting) {
+            if agent.readable
+                && (hovered || cursor || chatting)
+                && let Some(session) = row.key.session()
+            {
                 let ink = if chatting { theme.accent } else { theme.muted };
                 painter.icon_button(
                     Icon::Chat,
                     Point::new(right - 7.0, middle),
                     ink,
                     Action::OpenChat {
-                        session: row.session.clone(),
+                        session: session.clone(),
                         tab: agent.tab,
                         pane: agent.pane,
                     },
@@ -1343,7 +1484,12 @@ impl Interface {
             .agent
             .as_ref()
             .is_some_and(|agent| agent.status == AgentStatus::Blocked);
-        let detail_ink = if waits { theme.warning } else { theme.muted };
+        let broken = matches!(row.level, Level::Computer { .. }) && row.stale;
+        let detail_ink = if waits || broken {
+            theme.warning
+        } else {
+            theme.muted
+        };
         let detail_style = Style::plain(SMALL, detail_ink);
         let room = (right - left).max(0.0);
         let label_width = painter.text.measure(&row.label, style);
@@ -1378,14 +1524,21 @@ impl Interface {
         let since = *self.waiting_since.get_or_insert(now);
         let patient = now.duration_since(since) < PATIENCE;
         let mut buttons: Vec<(String, Emphasis, Action)> = Vec::new();
-        let (title, body) = match (&model.selection, &model.terminal) {
-            (Selection::Searching, _) if patient => return Some(since + PATIENCE),
-            (Selection::Searching, _) => ("Looking for vvmux…".to_owned(), String::new()),
-            (Selection::Missing(missing), _) => {
+        // A server is enough to work with, and then this computer needs no vvmux.
+        let usable = (model.machines.iter()).any(Machine::is_connected);
+        let selection = &model.this_machine().selection;
+        let blocked = !usable && matches!(model.terminal, Terminal::None(_));
+        let (title, body) = match (selection, &model.terminal) {
+            (Selection::Searching, _) if blocked && patient => return Some(since + PATIENCE),
+            (Selection::Searching, _) if blocked => {
+                ("Looking for vvmux…".to_owned(), String::new())
+            }
+            (Selection::Missing(missing), _) if blocked => {
                 buttons.push(("Locate…".into(), Emphasis::Main, Action::Locate));
                 buttons.push(("Try again".into(), Emphasis::Plain, Action::Refresh));
                 match missing {
-                    Missing::NotFound => (
+                    // The last two happen only elsewhere.
+                    Missing::NotFound | Missing::Disconnected(_) | Missing::NoShell => (
                         "vvmux is not installed where gvmux looks".to_owned(),
                         "Install vvmux, or show gvmux where the program is.".to_owned(),
                     ),
@@ -1405,18 +1558,18 @@ impl Interface {
                     ),
                 }
             }
-            (Selection::Ready(_), Terminal::None(reason)) => {
+            (_, Terminal::None(reason)) => {
                 self.waiting_since = None;
                 let last = model
                     .last_session
                     .as_ref()
-                    .filter(|name| model.sessions.contains_key(*name));
-                if let Some(name) = last {
+                    .filter(|session| model.sessions.contains_key(*session));
+                if let Some(session) = last {
                     let action = Action::Open {
-                        session: name.clone(),
+                        session: session.clone(),
                         place: Place::Current,
                     };
-                    buttons.push((format!("Open “{name}”"), Emphasis::Main, action));
+                    buttons.push((format!("Open {session}"), Emphasis::Main, action));
                 }
                 let main = if last.is_none() && model.sessions.is_empty() {
                     Emphasis::Main
@@ -1424,7 +1577,7 @@ impl Interface {
                     Emphasis::Plain
                 };
                 buttons.push(("New session".into(), main, Action::NameSession));
-                let title = if !model.scanned {
+                let title = if !model.machines.iter().any(|machine| machine.scanned) {
                     "Looking for sessions…"
                 } else if model.sessions.is_empty() {
                     "No sessions are running"
@@ -1444,8 +1597,9 @@ impl Interface {
             _ if patient => return Some(since + PATIENCE),
             _ => {
                 buttons.push(("Cancel".into(), Emphasis::Plain, Action::Cancel));
-                let name = model.open_session().unwrap_or_default();
-                (format!("Opening “{name}”…"), String::new())
+                let session = model.open_session().map(Address::to_string);
+                let session = session.unwrap_or_default();
+                (format!("Opening {session}…"), String::new())
             }
         };
         let column = (area.width() - 48.0).clamp(1.0, 440.0);
@@ -1619,12 +1773,14 @@ fn heading(model: &Model) -> (Vec<String>, Option<(String, Tone)>) {
             (sidebar::status_text(*status).to_owned(), tone)
         });
         let agent = agent_name(model, &chat.target);
-        return (vec![chat.target.session.clone(), agent], status);
+        let mut parts = path(&chat.target.session);
+        parts.push(agent);
+        return (parts, status);
     }
-    let Some(name) = model.open_session() else {
+    let Some(session) = model.open_session() else {
         return (vec!["gvmux".to_owned()], None);
     };
-    let mut parts = vec![name.to_owned()];
+    let mut parts = path(session);
     if !matches!(model.terminal, Terminal::Live(_)) {
         return (parts, Some(("Opening…".to_owned(), Tone::Calm)));
     }
@@ -1650,6 +1806,15 @@ fn heading(model: &Model) -> (Vec<String>, Option<(String, Tone)>) {
         note = Some(("Not up to date".to_owned(), Tone::Calm));
     }
     (parts, note)
+}
+
+/// A session with its computer, unless that is this one.
+fn path(address: &Address) -> Vec<String> {
+    let computer = address.computer.remote().map(Remote::label);
+    computer
+        .into_iter()
+        .chain([address.session.clone()])
+        .collect()
 }
 
 /// What to call the agent of a chat.

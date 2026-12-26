@@ -7,6 +7,7 @@
 // Rust guideline compliant 2026-10-07
 
 use std::collections::{HashMap, VecDeque};
+use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -14,19 +15,25 @@ use std::time::{Duration, Instant};
 use crate::client::exe::Program;
 use crate::client::plan::Failure;
 use crate::client::process::Cancel;
+use crate::client::ssh::Computer;
 use crate::client::wire::{AgentStatus, Conversation};
 use crate::client::{self, Error};
 
 mod claude;
 mod codex;
 mod locate;
+mod remote;
 mod tail;
 
+use remote::Reader;
 use tail::Tail;
 
 /// How often an open conversation is checked for new lines. Slower would feel detached from the
 /// terminal; faster would not be noticeable.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(400);
+/// The same for a conversation on another computer, where each look is a command. Agents write
+/// whole messages, so that being half a second later is hard to notice.
+const REMOTE_FOLLOW_INTERVAL: Duration = Duration::from_secs(1);
 /// How often the pane is asked again which conversation it hosts, on top of agent events.
 const IDENTITY_INTERVAL: Duration = Duration::from_secs(5);
 /// How much of a long conversation is read at first. It parses in well under a tenth of a second,
@@ -234,6 +241,10 @@ struct Worker<F> {
 impl<F: FnMut(Option<&Conversation>, Update)> Worker<F> {
     fn run(&mut self, requests: &mpsc::Receiver<Request>) {
         let mut identify_at = Instant::now();
+        let interval = match self.program.computer {
+            Computer::This => FOLLOW_INTERVAL,
+            Computer::Remote(_) => REMOTE_FOLLOW_INTERVAL,
+        };
         loop {
             if Instant::now() >= identify_at {
                 self.identify();
@@ -244,7 +255,7 @@ impl<F: FnMut(Option<&Conversation>, Update)> Worker<F> {
                 return;
             }
             self.publish();
-            match requests.recv_timeout(FOLLOW_INTERVAL) {
+            match requests.recv_timeout(interval) {
                 Ok(Request::Identify) => identify_at = Instant::now(),
                 Ok(Request::Earlier) => self.extend(),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -289,7 +300,7 @@ impl<F: FnMut(Option<&Conversation>, Update)> Worker<F> {
         // A file that was missing may have been created since: agents write it with the first
         // message, after reporting its name.
         if !same || !matches!(self.source, Source::File { .. }) {
-            self.source = open(&conversation, FIRST_WINDOW_BYTES);
+            self.open(&conversation, FIRST_WINDOW_BYTES);
         }
         self.conversation = Some(conversation);
     }
@@ -308,10 +319,12 @@ impl<F: FnMut(Option<&Conversation>, Update)> Worker<F> {
             Ok(tail::Progress::Same) => {}
             Ok(tail::Progress::Replaced) => {
                 let window = *window;
-                if let Some(conversation) = &self.conversation {
-                    self.source = open(conversation, window);
+                if let Some(conversation) = self.conversation.clone() {
+                    self.open(&conversation, window);
                 }
             }
+            // What is on screen is still right as far as it goes.
+            Err(error) if error.kind() == ErrorKind::NotConnected => {}
             Err(_) => self.source = Source::Absent(Absent::Unreadable),
         }
     }
@@ -324,9 +337,24 @@ impl<F: FnMut(Option<&Conversation>, Update)> Worker<F> {
             return;
         }
         let window = window.saturating_mul(WINDOW_GROWTH).min(MAX_WINDOW_BYTES);
-        if let Some(conversation) = &self.conversation {
-            self.source = open(conversation, window);
+        if let Some(conversation) = self.conversation.clone() {
+            self.open(&conversation, window);
             self.follow();
+        }
+    }
+
+    /// Read a conversation from its last `window` bytes on.
+    fn open(&mut self, conversation: &Conversation, window: u64) {
+        let opened = match self.program.computer {
+            Computer::This => open(conversation, window),
+            Computer::Remote(_) => open_with(conversation, window, || {
+                let reader = Reader::new(self.program.clone(), conversation, self.cancel.clone())?;
+                Ok(Tail::open_there(reader, window))
+            }),
+        };
+        // Without a connection there is nothing new to say.
+        if let Some(source) = opened {
+            self.source = source;
         }
     }
 
@@ -381,25 +409,39 @@ impl Update {
     }
 }
 
-fn open(conversation: &Conversation, window: u64) -> Source {
+/// Open a conversation on this computer.
+fn open(conversation: &Conversation, window: u64) -> Option<Source> {
+    open_with(conversation, window, || {
+        let path = locate::locate(conversation, &locate::Roots::from_environment())?;
+        Ok(Tail::open(&path, window))
+    })
+}
+
+/// Combine a parser with a reader, or say why not. `None` says that it is not known.
+fn open_with(
+    conversation: &Conversation,
+    window: u64,
+    tail: impl FnOnce() -> Result<std::io::Result<Tail>, Absent>,
+) -> Option<Source> {
     let Some(parser) = Parser::for_agent(&conversation.kind) else {
-        return Source::Absent(Absent::Unsupported);
+        return Some(Source::Absent(Absent::Unsupported));
     };
-    let path = match locate::locate(conversation, &locate::Roots::from_environment()) {
-        Ok(path) => path,
-        Err(reason) => return Source::Absent(reason),
-    };
-    match Tail::open(&path, window) {
-        Ok(tail) => Source::File {
-            tail: Box::new(tail),
-            parser: Box::new(parser),
-            window,
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Source::Absent(Absent::NotFound)
+    let absent = match tail() {
+        Ok(Ok(tail)) => {
+            return Some(Source::File {
+                tail: Box::new(tail),
+                parser: Box::new(parser),
+                window,
+            });
         }
-        Err(_) => Source::Absent(Absent::Unreadable),
-    }
+        Ok(Err(error)) => match error.kind() {
+            ErrorKind::NotConnected => return None,
+            ErrorKind::NotFound => Absent::NotFound,
+            _ => Absent::Unreadable,
+        },
+        Err(reason) => reason,
+    };
+    Some(Source::Absent(absent))
 }
 
 /// The reader for one provider's file format.
@@ -531,7 +573,7 @@ fn single_line(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Read a bounded conversation window for an explicit agent identity.
+/// Read a bounded window of a conversation on this computer, for an explicit agent identity.
 pub fn snapshot(conversation: &Conversation, expanded: bool) -> View {
     let window = if expanded {
         MAX_WINDOW_BYTES
@@ -539,11 +581,11 @@ pub fn snapshot(conversation: &Conversation, expanded: bool) -> View {
         FIRST_WINDOW_BYTES
     };
     match open(conversation, window) {
-        Source::File {
+        Some(Source::File {
             mut tail,
             mut parser,
             ..
-        } => {
+        }) => {
             if !matches!(
                 tail.poll(&mut |offset, line| parser.line(offset, line)),
                 Ok(tail::Progress::Same)
@@ -555,8 +597,8 @@ pub fn snapshot(conversation: &Conversation, expanded: bool) -> View {
                 earlier: !expanded && tail.has_earlier(),
             }
         }
-        Source::Absent(reason) => View::Absent(reason),
-        Source::Unknown => View::Looking,
+        Some(Source::Absent(reason)) => View::Absent(reason),
+        Some(Source::Unknown) | None => View::Looking,
     }
 }
 
