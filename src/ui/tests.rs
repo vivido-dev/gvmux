@@ -233,8 +233,61 @@ fn a_new_session_goes_to_the_server_it_was_asked_for() {
 }
 
 #[test]
+fn servers_are_set_apart_from_what_is_above_them() {
+    let mut desk = Desk::new(sample::networked());
+    // Without its tabs, everything fits into the window.
+    desk.model.toggle(&sample::here("api"));
+    desk.draw();
+    let computers = (desk.model.machines.iter())
+        .map(|machine| machine.computer.clone())
+        .collect::<Vec<_>>();
+    // Pressing the name of one that cannot be used tries it again instead of folding it.
+    let top = |desk: &Desk, computer: &Computer| {
+        let names = [
+            Action::ToggleComputer(computer.clone()),
+            Action::Reconnect(computer.clone()),
+        ];
+        let hits = desk.ui.hits.iter();
+        hits.filter(|hit| names.contains(&hit.action))
+            .map(|hit| hit.area.y0)
+            .next()
+            .unwrap()
+    };
+    let list = desk.ui.list_area;
+    let rows = desk.ui.rows(&desk.model);
+    for (gaps, computer) in computers.iter().enumerate() {
+        let key = RowKey::Computer(computer.clone());
+        let above = rows.iter().position(|row| row.key == key).unwrap();
+        let expected = list.y0 + above as f64 * ROW_HEIGHT + gaps as f64 * COMPUTER_GAP;
+        let top = top(&desk, computer);
+        assert!((top - expected).abs() < 0.5, "{top} instead of {expected}");
+        if gaps > 0 {
+            let line = Point::new(list.center().x, top - COMPUTER_GAP / 2.0);
+            let under = desk.ui.hit(line).map(|hit| &hit.action);
+            assert_eq!(under, Some(&Action::FocusList), "only the background");
+        }
+    }
+
+    // The keyboard still reaches the end of a list that does not fit.
+    let small = Size::new(SIZE.width, 330.0);
+    desk.ui.act(Action::FocusList, &mut desk.model, desk.now);
+    for _ in 0..20 {
+        desk.press(NamedKey::ArrowDown);
+    }
+    let last = computers.last().unwrap();
+    assert_eq!(desk.ui.cursor, Some(RowKey::Computer(last.clone())));
+    desk.ui.reveal_cursor = true;
+    desk.ui
+        .paint(&mut Scene::new(), &desk.model, small, desk.now);
+    let (list, top) = (desk.ui.list_area, top(&desk, last));
+    assert!(desk.ui.list_scroll > 0.0, "it has to be scrolled");
+    assert!(top >= list.y0 && top + ROW_HEIGHT <= list.y1 + 1.0);
+}
+
+#[test]
 fn a_server_without_a_usable_program_can_be_corrected_and_tried_again() {
     let mut desk = Desk::new(sample::networked());
+    desk.model.toggle(&sample::here("api"));
     desk.model.take_effects();
     let attic = desk.model.machines[2].computer.clone();
     assert!(!desk.offers(|action| *action == Action::NameSessionOn(attic.clone())));

@@ -51,6 +51,8 @@ const SIDEBAR_WIDTH: f64 = 260.0;
 const MIN_CONTENT: f64 = 320.0;
 /// Height of one row in the session list.
 const ROW_HEIGHT: f64 = 27.0;
+/// Room above a computer's name, for the line that sets it apart from the one before it.
+const COMPUTER_GAP: f64 = 13.0;
 /// How long a switch may take before the window says what it is doing. Most take less, and text
 /// that flashes by is only a distraction.
 const PATIENCE: Duration = Duration::from_millis(400);
@@ -1342,12 +1344,26 @@ impl Interface {
             );
             return;
         }
-        let height = rows.len() as f64 * ROW_HEIGHT + 8.0;
+        let is_apart =
+            |index: usize, row: &Row| index > 0 && matches!(row.level, Level::Computer { .. });
+        let mut end = 0.0;
+        let tops = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                if is_apart(index, row) {
+                    end += COMPUTER_GAP;
+                }
+                end += ROW_HEIGHT;
+                end - ROW_HEIGHT
+            })
+            .collect::<Vec<_>>();
+        let height = end + 8.0;
         if std::mem::take(&mut self.reveal_cursor)
             && let Some(cursor) = &self.cursor
             && let Some(index) = rows.iter().position(|row| row.key == *cursor)
         {
-            let top = index as f64 * ROW_HEIGHT;
+            let top = tops[index];
             self.list_scroll = self
                 .list_scroll
                 .min(top)
@@ -1357,10 +1373,18 @@ impl Interface {
             .list_scroll
             .clamp(0.0, (height - area.height()).max(0.0));
         painter.clip(area);
-        for (index, row) in rows.iter().enumerate() {
-            let top = area.y0 + index as f64 * ROW_HEIGHT - self.list_scroll;
-            if top + ROW_HEIGHT < area.y0 || top > area.y1 {
+        for (index, (row, top)) in rows.iter().zip(tops).enumerate() {
+            let top = area.y0 + top - self.list_scroll;
+            if top + ROW_HEIGHT < area.y0 || top - COMPUTER_GAP > area.y1 {
                 continue;
+            }
+            if is_apart(index, row) {
+                let line = (top - COMPUTER_GAP / 2.0).floor();
+                painter.fill(
+                    Rect::new(area.x0 + 10.0, line, area.x1 - 10.0, line + 1.0),
+                    0.0,
+                    theme.border,
+                );
             }
             let frame = Rect::new(area.x0 + 6.0, top, area.x1 - 6.0, top + ROW_HEIGHT - 1.0);
             self.paint_row(painter, frame, row, model);
