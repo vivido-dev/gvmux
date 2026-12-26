@@ -1,0 +1,142 @@
+[package]
+name = "gvmux"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Wensheng Wang <wenshengwang@gmail.com>"]
+description = "Desktop session browser and agent chat for vvmux"
+rust-version = "1.95.0"
+repository = "https://github.com/vivido-dev/gvmux"
+readme = "README.md"
+keywords = ["terminal", "multiplexer", "gui", "vvmux"]
+categories = ["gui", "command-line-utilities"]
+publish = false
+
+[lib]
+name = "gvmux"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gvmux"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+bytemuck = "1.25"
+home = "0.5"
+mimalloc = "0.1"
+pulldown-cmark = { version = "0.13", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+toml = "1"
+vello = { version = "0.12", default-features = false, features = ["wgpu"] }
+vivid_sdk = { version = "1.5", path = "../vivid_sdk", features = [
+  "vector-texture",
+] }
+vivido = { version = "0.5.7", path = "../vivido" }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSApplication",
+  "NSButton",
+  "NSControl",
+  "NSGraphics",
+  "NSMenu",
+  "NSMenuItem",
+  "NSOpenPanel",
+  "NSPanel",
+  "NSPasteboard",
+  "NSResponder",
+  "NSSavePanel",
+  "NSView",
+  "NSWindow",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "CFRunLoop",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSArray",
+  "NSGeometry",
+  "NSRunLoop",
+  "NSString",
+  "NSURL",
+  "block2",
+] }
+raw-window-handle = "0.6"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# The guideline lint baseline (M-STATIC-VERIFICATION), shared with vvmux.
+[lints.rust]
+ambiguous_negative_literals = "warn"
+missing_debug_implementations = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_lifetimes = "warn"
+
+[lints.clippy]
+cargo = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+correctness = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+allow_attributes_without_reason = "warn"
+as_pointer_underscore = "warn"
+assertions_on_result_states = "warn"
+clone_on_ref_ptr = "warn"
+deref_by_slicing = "warn"
+disallowed_script_idents = "warn"
+empty_drop = "warn"
+empty_enum_variants_with_brackets = "warn"
+empty_structs_with_brackets = "warn"
+fn_to_numeric_cast_any = "warn"
+if_then_some_else_none = "warn"
+map_err_ignore = "warn"
+redundant_type_annotations = "warn"
+renamed_function_params = "warn"
+semicolon_outside_block = "warn"
+undocumented_unsafe_blocks = "warn"
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+unneeded_field_pattern = "warn"
+unused_result_ok = "warn"
+too_long_first_doc_paragraph = "warn"
+# May cause issues with structured logging otherwise.
+literal_string_with_formatting_args = "allow"
+# Opt-outs from `pedantic` and `cargo`, each a judgment call the guideline leaves to the project:
+# Terminal, layout, and wire geometry moves between `u16`, `u32`, `usize`, and `i32`
+# constantly. Values from untrusted input go through checked conversion (AGENTS.md), so these
+# lints would mostly flag already-bounded internal arithmetic.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+# Positions in lists and texts are far below 2^52.
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+# Function length is reviewed with module structure, not a line threshold.
+too_many_lines = "allow"
+# Ownership-taking signatures are used for values that are consumed or moved to threads.
+needless_pass_by_value = "allow"
+# Terminal modes, cells, and configuration mirror independent wire and protocol flags.
+struct_excessive_bools = "allow"
+# Paired names such as `rows`/`cols` and `reader`/`writer` are intentional.
+similar_names = "allow"
+# Duplicate versions come from transitive dependencies outside this workspace's control.
+multiple_crate_versions = "allow"
+
+[workspace]
+resolver = "3"
