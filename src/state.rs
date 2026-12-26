@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ui::theme::Appearance;
+
 /// Largest file read. A real one is well under a kilobyte.
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 
@@ -29,6 +31,8 @@ pub struct State {
     pub sidebar_width: Option<f64>,
     /// Whether the sidebar was hidden.
     pub sidebar_hidden: bool,
+    /// Light, dark, or like the system.
+    pub appearance: Appearance,
     /// Where the window was.
     pub window: Option<Bounds>,
 }
@@ -132,6 +136,7 @@ mod tests {
             last_server: Some("vvssh -p 2222 me@build".into()),
             sidebar_width: Some(300.0),
             sidebar_hidden: true,
+            appearance: Appearance::Light,
             window: Some(DISPLAY),
         };
         save(&path, &state).unwrap();
@@ -150,8 +155,12 @@ mod tests {
             assert_eq!(load(&path), State::default());
         }
         // Settings of a newer version are ignored rather than a reason to forget the rest.
-        std::fs::write(&path, "last_session = \"api\"\nfuture = 1").unwrap();
-        assert_eq!(load(&path).last_session.as_deref(), Some("api"));
+        for newer in ["future = 1", "appearance = \"sepia\""] {
+            std::fs::write(&path, format!("last_session = \"api\"\n{newer}")).unwrap();
+            let state = load(&path);
+            assert_eq!(state.last_session.as_deref(), Some("api"));
+            assert_eq!(state.appearance, Appearance::System);
+        }
     }
 
     #[test]

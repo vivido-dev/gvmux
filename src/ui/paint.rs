@@ -2,8 +2,12 @@
 
 // Rust guideline compliant 2026-10-07
 
+use std::f64::consts::FRAC_PI_4;
+
 use vello::Scene;
-use vello::kurbo::{Affine, BezPath, Circle, Line, Point, Rect, RoundedRect, Shape, Stroke, Vec2};
+use vello::kurbo::{
+    Affine, Arc, BezPath, Circle, Line, Point, Rect, RoundedRect, Shape, Stroke, Vec2,
+};
 use vello::peniko::{Color, Fill};
 
 use super::Action;
@@ -51,6 +55,12 @@ pub enum Icon {
     Check,
     /// Copy.
     Copy,
+    /// Light colors.
+    Sun,
+    /// Dark colors.
+    Moon,
+    /// The system's colors.
+    Display,
 }
 
 /// How a button looks.
@@ -320,11 +330,34 @@ impl<'a> Painter<'a> {
                 path.quad_to((-6.0, -5.0), (-3.0, -5.0));
             }
             Icon::Refresh => {
-                let arc = vello::kurbo::Arc::new((0.0, 0.0), (4.5, 4.5), -0.6, 5.0, 0.0);
+                let arc = Arc::new((0.0, 0.0), (4.5, 4.5), -0.6, 5.0, 0.0);
                 path.extend(arc.path_elements(0.1));
                 path.move_to((4.6, -5.6));
                 path.line_to((4.2, -2.2));
                 path.line_to((0.9, -3.2));
+            }
+            Icon::Sun => {
+                for ray in 0..8 {
+                    let ray = Vec2::from_angle(f64::from(ray) * FRAC_PI_4);
+                    path.move_to((ray * 4.6).to_point());
+                    path.line_to((ray * 6.4).to_point());
+                }
+                path.extend(Circle::new((0.0, 0.0), 2.6).path_elements(0.1));
+            }
+            Icon::Moon => {
+                // A circle and the bite taken out of it, which meet in the two tips.
+                path.extend(Arc::new((0.0, 0.0), (5.2, 5.2), 0.088, 4.538, 0.0).path_elements(0.1));
+                path.extend(
+                    Arc::new((2.8, -2.8), (4.04, 4.04), 3.778, -2.845, 0.0).append_iter(0.1),
+                );
+                path.close_path();
+            }
+            Icon::Display => {
+                path.extend(RoundedRect::new(-6.0, -5.0, 6.0, 2.5, 1.5).path_elements(0.1));
+                path.move_to((0.0, 2.5));
+                path.line_to((0.0, 5.0));
+                path.move_to((-3.0, 5.0));
+                path.line_to((3.0, 5.0));
             }
         }
         self.scene.stroke(
@@ -358,7 +391,7 @@ impl<'a> Painter<'a> {
                     Affine::IDENTITY,
                     Color::from(ink),
                     None,
-                    &vello::kurbo::Arc::new(center, (4.2, 4.2), 0.0, 4.4, 0.0),
+                    &Arc::new(center, (4.2, 4.2), 0.0, 4.4, 0.0),
                 );
             }
             AgentStatus::Idle => {

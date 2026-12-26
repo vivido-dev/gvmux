@@ -37,7 +37,7 @@ use field::{Field, Reaction};
 use paint::{BUTTON_HEIGHT, Emphasis, Hit, Icon, Painter, RADIUS, SMALL, TEXT};
 use sidebar::{Key as RowKey, Level, Row};
 use text::{Style, Text};
-use theme::Theme;
+use theme::{Appearance, Theme};
 
 /// Height of the strip along the top, which doubles as the window's title bar.
 pub const BAR_HEIGHT: f64 = 44.0;
@@ -124,6 +124,8 @@ pub enum Action {
     FocusList,
     /// Show or hide the sidebar.
     ToggleSidebar,
+    /// Go on to the next of light, dark and the system's colors.
+    NextAppearance,
     /// Type into the composer.
     FocusComposer,
     /// Send what the composer holds.
@@ -151,6 +153,8 @@ pub enum Request {
     MobileDevices,
     /// Keep the list of computers for the next time.
     Remember,
+    /// Give the window this appearance and keep it for the next time.
+    Appear(Appearance),
     /// Put text on the clipboard.
     Copy(String),
     /// Let the pointer move the window.
@@ -202,7 +206,9 @@ pub struct Interface {
     text: Text,
     /// What receives the keyboard.
     pub focus: Focus,
-    /// Whether the system uses a dark appearance.
+    /// Light, dark, or like the system.
+    pub appearance: Appearance,
+    /// Whether the system uses a dark appearance. Current only while `appearance` follows it.
     pub dark: bool,
     /// Whether the window fills its screen and has no buttons of its own.
     pub fullscreen: bool,
@@ -259,6 +265,7 @@ impl Interface {
         Self {
             text: Text::new(),
             focus: Focus::List,
+            appearance: Appearance::default(),
             dark: true,
             fullscreen: false,
             sidebar_width: SIDEBAR_WIDTH,
@@ -296,7 +303,11 @@ impl Interface {
     }
 
     fn theme(&self) -> Theme {
-        if self.dark { Theme::DARK } else { Theme::LIGHT }
+        match self.appearance {
+            Appearance::Dark => Theme::DARK,
+            Appearance::System if self.dark => Theme::DARK,
+            Appearance::Light | Appearance::System => Theme::LIGHT,
+        }
     }
 
     // ---- Actions ----
@@ -417,6 +428,10 @@ impl Interface {
                 if !self.sidebar_shown && self.focus != Focus::Composer {
                     self.focus = Focus::Terminal;
                 }
+            }
+            Action::NextAppearance => {
+                self.appearance = self.appearance.next();
+                return Some(Request::Appear(self.appearance));
             }
             Action::FocusComposer => self.focus = Focus::Composer,
             Action::Send => {
@@ -1102,7 +1117,7 @@ impl Interface {
         let frame = Rect::new(inner.x0, y, inner.x1, y + 28.0);
         let typed = self.paint_filter(painter, frame);
         let top = frame.y1 + 8.0;
-        let bottom = Self::paint_footer(painter, inner, model);
+        let bottom = self.paint_footer(painter, inner, model);
         self.paint_rows(
             painter,
             Rect::new(area.x0, top, area.x1, bottom.max(top)),
@@ -1241,7 +1256,7 @@ impl Interface {
     }
 
     /// Draw the footer, returning where it begins.
-    fn paint_footer(painter: &mut Painter<'_>, inner: Rect, model: &Model) -> f64 {
+    fn paint_footer(&self, painter: &mut Painter<'_>, inner: Rect, model: &Model) -> f64 {
         let theme = painter.theme;
         let middle = inner.y1 - 20.0;
         let (label, ink) = match &model.this_machine().selection {
@@ -1252,7 +1267,7 @@ impl Interface {
         let row = Rect::new(
             inner.x0 - 4.0,
             middle - 13.0,
-            inner.x1 - 30.0,
+            inner.x1 - 58.0,
             middle + 13.0,
         );
         if painter.hovers(row) {
@@ -1271,6 +1286,17 @@ impl Interface {
             Point::new(inner.x1 - 13.0, middle),
             theme.muted,
             Action::Refresh,
+        );
+        let icon = match self.appearance {
+            Appearance::Light => Icon::Sun,
+            Appearance::Dark => Icon::Moon,
+            Appearance::System => Icon::Display,
+        };
+        painter.icon_button(
+            icon,
+            Point::new(inner.x1 - 41.0, middle),
+            theme.muted,
+            Action::NextAppearance,
         );
         let mut middle = middle;
         for (label, action) in [

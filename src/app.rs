@@ -33,6 +33,7 @@ use crate::model::{Address, Effect, Message, Model};
 use crate::platform;
 use crate::redraw::{self, Redraw};
 use crate::state::{self, Bounds, State};
+use crate::ui::theme::Appearance;
 use crate::ui::{Action, Focus, Frame, Interface, Pointer, Request};
 use crate::worker::{Post, Worker};
 
@@ -140,6 +141,7 @@ impl App {
         });
         let mut interface = Interface::new();
         interface.sidebar_shown = !state.sidebar_hidden;
+        interface.appearance = state.appearance;
         if let Some(width) = state.sidebar_width.filter(|width| width.is_finite()) {
             interface.set_sidebar_width(width);
         }
@@ -206,7 +208,7 @@ impl App {
             false,
         )
         .context("the window cannot be drawn")?;
-        self.interface.dark = window.theme() != Some(SystemTheme::Light);
+        self.interface.dark = appear(&window, self.interface.appearance);
         self.host.set_window(Arc::clone(&window));
         self.canvas = Some(Canvas {
             window: Arc::clone(&window),
@@ -358,6 +360,10 @@ impl App {
                 }
             }
             Some(Request::Remember) => self.save(),
+            Some(Request::Appear(appearance)) => {
+                self.interface.dark = appear(&canvas.window, appearance);
+                self.save();
+            }
             Some(Request::Copy(text)) => platform::set_clipboard(&text),
             Some(Request::MoveWindow) => {
                 let _ = canvas.window.drag_window();
@@ -378,6 +384,7 @@ impl App {
             .map(Remote::to_string);
         self.state.sidebar_width = Some(self.interface.sidebar_width);
         self.state.sidebar_hidden = !self.interface.sidebar_shown;
+        self.state.appearance = self.interface.appearance;
         if let Some(canvas) = &self.canvas
             && canvas.window.fullscreen().is_none()
             && let Ok(position) = canvas.window.outer_position()
@@ -650,6 +657,19 @@ impl App {
         };
         self.host.forward(event_loop, event);
     }
+}
+
+/// Give what the system draws of the window this appearance, returning whether it is dark now.
+///
+/// The system reports its own changes only to windows that follow it, so whoever goes back to
+/// following it has to look what it uses by then.
+fn appear(window: &Window, appearance: Appearance) -> bool {
+    window.set_theme(match appearance {
+        Appearance::Light => Some(SystemTheme::Light),
+        Appearance::Dark => Some(SystemTheme::Dark),
+        Appearance::System => None,
+    });
+    window.theme() != Some(SystemTheme::Light)
 }
 
 /// Align an area with the display's pixels, so that the terminal's edges and text stay sharp.

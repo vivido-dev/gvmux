@@ -1,8 +1,39 @@
-//! Colors, following the system's light or dark appearance.
+//! Colors, following the system's light or dark appearance or the user's choice.
 
 // Rust guideline compliant 2026-10-07
 
+use serde::{Deserialize, Serialize};
+
 use super::text::Ink;
+
+/// Which colors the user wants.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    /// Always [`Theme::LIGHT`].
+    Light,
+    /// Always [`Theme::DARK`].
+    Dark,
+    /// Whatever the system uses.
+    ///
+    /// A value this version does not know counts as this one. Failing instead would make the state
+    /// file unreadable, and with it the user's servers.
+    #[default]
+    #[serde(other)]
+    System,
+}
+
+impl Appearance {
+    /// The one that the toggle goes to next.
+    #[must_use]
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+}
 
 /// The colors of one appearance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

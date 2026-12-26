@@ -462,6 +462,26 @@ fn the_sidebar_can_be_resized_within_limits() {
 }
 
 #[test]
+fn the_colors_go_around_and_follow_the_system_only_when_asked_to() {
+    let mut desk = Desk::new(sample::model());
+    let focus = desk.ui.focus;
+    assert_eq!(desk.ui.appearance, Appearance::System);
+    for (appearance, on_dark, on_light) in [
+        (Appearance::Light, Theme::LIGHT, Theme::LIGHT),
+        (Appearance::Dark, Theme::DARK, Theme::DARK),
+        (Appearance::System, Theme::DARK, Theme::LIGHT),
+    ] {
+        let request = desk.click(|action| *action == Action::NextAppearance);
+        assert_eq!(request, Some(Request::Appear(appearance)));
+        for (dark, theme) in [(false, on_light), (true, on_dark)] {
+            desk.ui.dark = dark;
+            assert_eq!(desk.ui.theme(), theme, "{appearance:?}");
+        }
+    }
+    assert_eq!(desk.ui.focus, focus, "typing goes on where it was");
+}
+
+#[test]
 fn every_state_can_be_drawn_in_a_tiny_window() {
     for model in [
         sample::starting(),

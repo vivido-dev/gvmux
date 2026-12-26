@@ -92,6 +92,9 @@ Nothing you read or write is stored or logged by gvmux. A message is sent only w
 waits for one. When it is asking a question, answer in the terminal, because typed text could
 otherwise confirm something you have not read.
 
+**Light and dark.** The button beside the refresh button at the bottom of the sidebar goes from the
+system's colors (a display) to light (a sun) and dark (a moon). It does not change the terminal.
+
 **Terminal settings.** The terminal is [Vivido](https://github.com/vivido-dev/vivido) and uses your
 Vivido configuration, including fonts, colors and key bindings.
 
@@ -99,7 +102,7 @@ Vivido configuration, including fonts, colors and key bindings.
 
 | Where | What |
 | --- | --- |
-| `$XDG_STATE_HOME/gvmux/state.toml`, or `~/.local/state/gvmux/state.toml` | The window's place, the sidebar, the last session's name, the `vvmux` you chose and the servers you added |
+| `$XDG_STATE_HOME/gvmux/state.toml`, or `~/.local/state/gvmux/state.toml` | The window's place, the sidebar, light or dark, the last session's name, the `vvmux` you chose and the servers you added |
 | `/tmp/gvmux-<user id>/` | The shared connections to servers, which end half a minute after their last use |
 
 ## Develop

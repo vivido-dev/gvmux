@@ -12,6 +12,7 @@ use vivido::display::renderer::SceneRenderer;
 use vivido::display::window::RenderSource;
 use winit::dpi::PhysicalSize;
 
+use super::theme::Appearance;
 use super::{Action, Interface, PATIENCE, sample};
 use crate::chat::{Absent, View};
 use crate::client::wire::AgentStatus;
@@ -66,7 +67,11 @@ fn gallery() {
         let tone = if dark { "dark" } else { "light" };
         let ui = || {
             let mut ui = Interface::new();
-            ui.dark = dark;
+            ui.appearance = if dark {
+                Appearance::Dark
+            } else {
+                Appearance::Light
+            };
             ui
         };
         let view = View::Open {
@@ -74,7 +79,9 @@ fn gallery() {
             earlier: true,
         };
 
-        picture(&format!("empty-{tone}"), &mut ui(), &sample::empty());
+        let mut following = Interface::new();
+        following.dark = dark;
+        picture(&format!("empty-{tone}"), &mut following, &sample::empty());
         picture(&format!("old-{tone}"), &mut ui(), &sample::too_old());
         let mut naming = ui();
         let mut model = sample::closed();
