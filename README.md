@@ -52,6 +52,8 @@ session, exactly as it does inside vvmux.
 
 **Conversations.** They are read from the files Claude Code and Codex keep, and only for agents
 that told vvmux which conversation they are having (install the agent's vvmux plugin for that).
+Start Codex with `codex --no-daemon`: the background server its windows otherwise share cannot tell
+vvmux which pane a conversation is in.
 Nothing you read or write is stored or logged by gvmux. A message is sent only while the agent
 waits for one. When it is asking a question, answer in the terminal, because typed text could
 otherwise confirm something you have not read.

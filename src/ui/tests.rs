@@ -179,6 +179,14 @@ fn chatting(status: AgentStatus) -> Desk {
 }
 
 #[test]
+fn an_unlinked_codex_gets_advice_that_works_for_codex() {
+    let (_, codex) = explain(&Absent::NotReported, true);
+    let (_, other) = explain(&Absent::NotReported, false);
+    assert!(codex.contains("codex --no-daemon"));
+    assert!(!other.contains("daemon"));
+}
+
+#[test]
 fn enter_sends_only_to_an_agent_that_waits_for_a_prompt() {
     for (status, sends) in [
         (AgentStatus::Idle, true),

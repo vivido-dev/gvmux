@@ -1487,7 +1487,8 @@ impl Interface {
                 None
             }
             chat::View::Absent(absent) => {
-                let (title, body) = explain(absent);
+                let codex = open.agent.as_ref().is_some_and(|(kind, _)| kind == "codex");
+                let (title, body) = explain(absent, codex);
                 let mut y = area.center().y - 80.0;
                 y += painter.centered(title, Style::plain(15.0, theme.text).strong(), column, y)
                     + 6.0;
@@ -1659,7 +1660,7 @@ fn agent_name(model: &Model, target: &Target) -> String {
         .unwrap_or_else(|| "the agent".to_owned())
 }
 
-fn explain(absent: &Absent) -> (&'static str, &'static str) {
+fn explain(absent: &Absent, codex: bool) -> (&'static str, &'static str) {
     match absent {
         Absent::NoAgent => (
             "No agent here",
@@ -1668,6 +1669,12 @@ fn explain(absent: &Absent) -> (&'static str, &'static str) {
         Absent::Unsupported => (
             "This agent has no chat view",
             "gvmux can show conversations with Claude and Codex.",
+        ),
+        // Codex runs hooks in a server that all its windows share, which cannot know their panes.
+        Absent::NotReported if codex => (
+            "Codex has not said which conversation it is having",
+            "Its shared background server cannot tell vvmux. Quit Codex and start it with \
+             “codex --no-daemon”. It also needs its vvmux plugin, with the hook trusted in Codex.",
         ),
         Absent::NotReported => (
             "The agent has not said which conversation it is having",
