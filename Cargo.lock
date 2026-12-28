@@ -4887,7 +4887,7 @@ dependencies = [
 
 [[package]]
 name = "vivid_sdk"
-version = "1.5.13"
+version = "1.5.14"
 dependencies = [
  "bytemuck",
  "getrandom 0.4.4",
@@ -5030,7 +5030,7 @@ dependencies = [
 
 [[package]]
 name = "vvte"
-version = "0.15.3"
+version = "0.16.0"
 dependencies = [
  "bitflags 2.13.2",
  "cursor-icon",
