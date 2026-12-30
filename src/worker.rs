@@ -418,8 +418,8 @@ mod tests {
         let scan = Effect::Scan(1, Computer::This);
         assert_eq!(worker.run(scan.clone()), Some(scan));
         assert_eq!(
-            worker.run(Effect::CloseTerminal),
-            Some(Effect::CloseTerminal)
+            worker.run(Effect::CloseTerminal(1)),
+            Some(Effect::CloseTerminal(1))
         );
     }
 }

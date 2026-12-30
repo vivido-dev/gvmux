@@ -1,8 +1,9 @@
-//! The one terminal in the window, from its start to its confirmed end.
+//! The terminals in the window, from their start to their confirmed end.
 //!
-//! Vivido draws and drives the terminal; this decides when one exists, where it is, and when the
-//! model hears about it. Two terminals never run at the same time, not even during a switch: a
-//! new one is started only after the previous one's process has been reaped.
+//! Vivido draws and drives a terminal; this decides when one exists, where it is, and when the
+//! model hears about it. At most one is on screen. Others may be kept out of sight, so that going
+//! back to them takes no time. A session never has two: the second one is started only after the
+//! process of the first has been reaped, because the first would still hold the session's media.
 
 // Rust guideline compliant 2026-10-07
 
@@ -16,14 +17,14 @@ use vello::kurbo::Rect;
 use vivido::cli::{IpcSignalName, Options, ParsedOptions};
 use vivido::config::ui_config::Program as Command;
 use vivido::terminal::term::TermMode;
-use vivido::{Event, LoopHandle, ParentWindowHandle, Processor, WindowOptions};
+use vivido::{Event, LoopHandle, ParentWindowHandle, Processor, WindowContext, WindowOptions};
 use winit::event::{Event as WinitEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
 
 use crate::client;
 use crate::client::exe::Program;
-use crate::model::{Message, Ticket};
+use crate::model::{Address, Message, Ticket};
 use crate::platform::{self, Pair};
 
 /// How long a terminal may take to stop before it is killed.
@@ -39,9 +40,9 @@ pub struct Host {
     processor: Processor,
     /// Keeps the terminal description that the programs inside use on disk.
     _terminfo: vivido::tty::TerminfoGuard,
-    terminal: Option<Terminal>,
-    /// A terminal to start once the current one is gone.
-    waiting: Option<Launch>,
+    terminals: Vec<Terminal>,
+    /// Terminals to start once their session's previous one is gone.
+    waiting: Vec<Launch>,
     area: Rect,
     messages: Vec<Message>,
 }
@@ -49,7 +50,7 @@ pub struct Host {
 impl fmt::Debug for Host {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Host")
-            .field("terminal", &self.terminal)
+            .field("terminals", &self.terminals)
             .field("waiting", &self.waiting)
             .finish_non_exhaustive()
     }
@@ -60,17 +61,20 @@ impl fmt::Debug for Host {
 struct Launch {
     ticket: Ticket,
     program: Program,
-    session: String,
+    session: Address,
     instance: String,
 }
 
 #[derive(Debug)]
 struct Terminal {
     ticket: Ticket,
+    session: Address,
     id: WindowId,
     /// Whether it has been accepted by the session.
     ready: bool,
     shown: bool,
+    /// Whether it waits out of sight for the user to come back.
+    kept: bool,
     /// When to stop waiting for its process to leave by itself.
     closing: Option<Instant>,
 }
@@ -95,8 +99,8 @@ impl Host {
             window: None,
             processor: Processor::new(config, options, event_loop),
             _terminfo: terminfo,
-            terminal: None,
-            waiting: None,
+            terminals: Vec::new(),
+            waiting: Vec::new(),
             area: Rect::ZERO,
             messages: Vec::new(),
         }
@@ -115,10 +119,18 @@ impl Host {
     /// The terminal behind a window, or `None` when the window is not a terminal.
     #[must_use]
     pub fn ticket(&self, window: WindowId) -> Option<Ticket> {
-        self.terminal
-            .as_ref()
-            .filter(|terminal| terminal.id == window)
+        self.terminals
+            .iter()
+            .find(|terminal| terminal.id == window)
             .map(|terminal| terminal.ticket)
+    }
+
+    /// Whether a terminal has been told to stop.
+    #[must_use]
+    pub fn is_closing(&self, ticket: Ticket) -> bool {
+        self.terminals
+            .iter()
+            .any(|terminal| terminal.ticket == ticket && terminal.closing.is_some())
     }
 
     /// Start a terminal attached to a session, on whatever computer the program runs.
@@ -127,7 +139,7 @@ impl Host {
         event_loop: &ActiveEventLoop,
         ticket: Ticket,
         program: Option<Program>,
-        session: String,
+        session: Address,
         instance: String,
     ) {
         let Some(program) = program else {
@@ -141,28 +153,36 @@ impl Host {
             session,
             instance,
         };
-        if self.terminal.is_some() {
-            self.waiting = Some(launch);
-            self.close();
+        if self.is_occupied(&launch.session) {
+            self.waiting.push(launch);
         } else {
             self.launch(event_loop, launch);
         }
     }
 
+    fn is_occupied(&self, session: &Address) -> bool {
+        self.terminals
+            .iter()
+            .any(|terminal| terminal.session == *session)
+    }
+
     fn launch(&mut self, event_loop: &ActiveEventLoop, launch: Launch) {
         match self.create(event_loop, &launch) {
             Ok(id) => {
-                self.terminal = Some(Terminal {
+                let terminal = Terminal {
                     ticket: launch.ticket,
+                    session: launch.session,
                     id,
                     ready: false,
                     shown: false,
+                    kept: false,
                     closing: None,
-                });
+                };
                 // Before the program inside starts drawing, so that it never sees another size.
-                if let Some(pair) = self.pair() {
+                if let Some(pair) = self.pair(&terminal) {
                     pair.place(self.area);
                 }
+                self.terminals.push(terminal);
             }
             Err(error) => {
                 eprintln!("gvmux: the terminal could not be started: {error:#}");
@@ -179,7 +199,10 @@ impl Host {
         let window = self.window.as_ref().context("there is no window yet")?;
         let (program, args) = launch
             .program
-            .terminal(client::attach_arguments(&launch.session, &launch.instance))
+            .terminal(client::attach_arguments(
+                &launch.session.session,
+                &launch.instance,
+            ))
             .context("a program's path is not text")?;
         let mut options = WindowOptions::default();
         options
@@ -202,50 +225,82 @@ impl Host {
         Ok(id)
     }
 
-    fn pair(&self) -> Option<Pair> {
-        let terminal = self.processor.window(self.terminal.as_ref()?.id)?;
+    fn pair(&self, terminal: &Terminal) -> Option<Pair> {
+        let terminal = self.processor.window(terminal.id)?;
         Pair::new(
             self.window.as_ref()?,
             terminal.display.window.raw_window_handle()?,
         )
     }
 
-    /// Close the terminal, answering with [`Message::TerminalClosed`] once it is gone.
-    pub fn close_terminal(&mut self) {
-        if self.waiting.take().is_none() && self.terminal.is_none() {
-            // The model always waits for an answer, also when there was nothing to do.
-            self.messages.push(Message::TerminalClosed(0));
-        }
-        self.close();
+    /// The terminal on screen.
+    fn shown_pair(&self) -> Option<Pair> {
+        self.pair(self.terminals.iter().find(|terminal| terminal.shown)?)
     }
 
-    fn close(&mut self) {
-        self.show(false);
-        let Some(terminal) = &mut self.terminal else {
+    /// Close a terminal. If it was running, [`Message::TerminalClosed`] follows once it is gone.
+    pub fn close(&mut self, ticket: Ticket) {
+        self.waiting.retain(|launch| launch.ticket != ticket);
+        let Some(index) = self
+            .terminals
+            .iter()
+            .position(|terminal| terminal.ticket == ticket && terminal.closing.is_none())
+        else {
             return;
         };
-        if terminal.closing.is_none() {
-            terminal.closing = Some(Instant::now() + CLOSE_TIMEOUT);
-            // Vivido closes the window when its process is gone. Closing the window first would
-            // wait for the process on this thread, while the process waits for this thread to
-            // answer the end of its media connection. Everything would stand still until one of
-            // the two gave up.
-            if let Some(window) = self.processor.window(terminal.id) {
-                let _ = window.signal_process_group(IpcSignalName::Hup);
+        self.set_shown(index, false);
+        let terminal = &mut self.terminals[index];
+        terminal.closing = Some(Instant::now() + CLOSE_TIMEOUT);
+        // Vivido closes the window when its process is gone. Closing the window first would wait
+        // for the process on this thread, while the process waits for this thread to answer the
+        // end of its media connection. Everything would stand still until one of the two gave up.
+        if let Some(window) = self.processor.window(terminal.id) {
+            let _ = window.signal_process_group(IpcSignalName::Hup);
+        }
+    }
+
+    /// Leave a terminal running out of sight until it is shown again.
+    ///
+    /// It keeps its size meanwhile, so that resizing the window changes only the session on
+    /// screen. [`Message::TerminalPlays`] follows if it has sound or video.
+    pub fn keep(&mut self, ticket: Ticket) {
+        if let Some(terminal) = self
+            .terminals
+            .iter_mut()
+            .find(|terminal| terminal.ticket == ticket)
+        {
+            terminal.kept = true;
+            // Without waiting for the next occasion to look.
+            if self.processor.window(terminal.id).is_some_and(plays) {
+                self.messages.push(Message::TerminalPlays(ticket));
             }
         }
     }
 
-    /// Show or hide the terminal.
-    pub fn show(&mut self, shown: bool) {
-        let pair = self.pair();
-        let Some(terminal) = &mut self.terminal else {
-            return;
-        };
-        if terminal.shown == shown || (shown && terminal.closing.is_some()) {
+    /// Show this terminal and no other.
+    pub fn show(&mut self, ticket: Option<Ticket>) {
+        // The new one first, so that our empty window does not appear between the two.
+        for shown in [true, false] {
+            for index in 0..self.terminals.len() {
+                let terminal = &self.terminals[index];
+                let wanted = Some(terminal.ticket) == ticket && terminal.closing.is_none();
+                if wanted == shown {
+                    self.set_shown(index, shown);
+                }
+            }
+        }
+    }
+
+    fn set_shown(&mut self, index: usize, shown: bool) {
+        if self.terminals[index].shown == shown {
             return;
         }
+        let pair = self.pair(&self.terminals[index]);
+        let terminal = &mut self.terminals[index];
         terminal.shown = shown;
+        if shown {
+            terminal.kept = false;
+        }
         if let Some(pair) = pair {
             if shown {
                 pair.place(self.area);
@@ -262,14 +317,16 @@ impl Host {
     /// Keep the terminal over this part of the window, in logical pixels.
     pub fn place(&mut self, area: Rect) {
         self.area = area;
-        if let Some(pair) = self.pair() {
-            pair.place(area);
+        for terminal in self.terminals.iter().filter(|terminal| !terminal.kept) {
+            if let Some(pair) = self.pair(terminal) {
+                pair.place(area);
+            }
         }
     }
 
-    /// Give the terminal the keyboard.
+    /// Give the terminal on screen the keyboard.
     pub fn focus(&self) {
-        if let Some(pair) = self.pair() {
+        if let Some(pair) = self.shown_pair() {
             pair.focus_terminal();
         }
     }
@@ -281,41 +338,46 @@ impl Host {
         }
     }
 
-    /// Whether the terminal has the keyboard.
+    /// Whether the terminal on screen has the keyboard.
     #[must_use]
     pub fn has_keyboard(&self) -> bool {
-        self.pair().is_some_and(|pair| pair.terminal_has_keyboard())
+        self.shown_pair()
+            .is_some_and(|pair| pair.terminal_has_keyboard())
     }
 
-    /// Look what became of the terminal, returning what the model should know.
+    /// Look what became of the terminals, returning what the model should know.
     pub fn poll(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> Vec<Message> {
         // Requests meant for a host with tabs and automation. This one has neither.
         drop(self.processor.take_shell_actions());
         drop(self.processor.take_host_requests());
-        if let Some(terminal) = &mut self.terminal {
-            match self.processor.window(terminal.id) {
-                None => {
-                    self.messages.push(Message::TerminalClosed(terminal.ticket));
-                    self.terminal = None;
-                    if let Some(launch) = self.waiting.take() {
-                        self.launch(event_loop, launch);
-                    }
+        self.terminals.retain_mut(|terminal| {
+            let Some(window) = self.processor.window(terminal.id) else {
+                self.messages.push(Message::TerminalClosed(terminal.ticket));
+                return false;
+            };
+            if let Some(deadline) = terminal.closing {
+                if deadline <= now {
+                    terminal.closing = Some(now + CLOSE_TIMEOUT);
+                    let _ = self.processor.close_window(terminal.id, true);
                 }
-                Some(window) => {
-                    // `vvmux` switches to the alternate screen right after the session accepted
-                    // it, and not before.
-                    if !terminal.ready
-                        && terminal.closing.is_none()
-                        && window.terminal_mode().contains(TermMode::ALT_SCREEN)
-                    {
-                        terminal.ready = true;
-                        self.messages.push(Message::TerminalReady(terminal.ticket));
-                    }
-                    if terminal.closing.is_some_and(|deadline| deadline <= now) {
-                        terminal.closing = Some(now + CLOSE_TIMEOUT);
-                        let _ = self.processor.close_window(terminal.id, true);
-                    }
-                }
+                return true;
+            }
+            // `vvmux` switches to the alternate screen right after the session accepted it, and
+            // not before.
+            if !terminal.ready && window.terminal_mode().contains(TermMode::ALT_SCREEN) {
+                terminal.ready = true;
+                self.messages.push(Message::TerminalReady(terminal.ticket));
+            }
+            if terminal.kept && plays(window) {
+                self.messages.push(Message::TerminalPlays(terminal.ticket));
+            }
+            true
+        });
+        for launch in std::mem::take(&mut self.waiting) {
+            if self.is_occupied(&launch.session) {
+                self.waiting.push(launch);
+            } else {
+                self.launch(event_loop, launch);
             }
         }
         std::mem::take(&mut self.messages)
@@ -323,34 +385,54 @@ impl Host {
 
     /// When [`Self::poll`] has to be called at the latest.
     #[must_use]
-    pub fn deadline(&self) -> Option<Instant> {
-        self.terminal.as_ref()?.closing
+    pub fn deadline(&self, now: Instant) -> Option<Instant> {
+        if !self.messages.is_empty() {
+            return Some(now);
+        }
+        self.terminals
+            .iter()
+            .filter_map(|terminal| terminal.closing)
+            .min()
     }
 
     /// Stop everything because the app is quitting. Sessions keep running.
     pub fn quit(&mut self, event_loop: &ActiveEventLoop) {
-        self.show(false);
-        if let Some(window) = self
-            .terminal
-            .as_ref()
-            .and_then(|terminal| self.processor.window(terminal.id))
-        {
+        self.show(None);
+        let windows = self
+            .terminals
+            .iter()
+            .filter_map(|terminal| self.processor.window(terminal.id))
+            .collect::<Vec<_>>();
+        for window in &windows {
             let _ = window.signal_process_group(IpcSignalName::Hup);
-            // Vivido stops reading as it shuts down, and macOS holds back a process that still
-            // has something to write. Connections say goodbye, so let them finish first. The
-            // signal does nothing but tell whether the process is there.
-            let deadline = Instant::now() + QUIT_TIMEOUT;
-            while window.signal_process_group(IpcSignalName::Cont).is_ok()
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(QUIT_POLL);
-            }
+        }
+        // Vivido stops reading as it shuts down, and macOS holds back a process that still has
+        // something to write. Connections say goodbye, so let them finish first. The signal does
+        // nothing but tell whether the process is there.
+        let deadline = Instant::now() + QUIT_TIMEOUT;
+        while Instant::now() < deadline
+            && windows
+                .iter()
+                .any(|window| window.signal_process_group(IpcSignalName::Cont).is_ok())
+        {
+            std::thread::sleep(QUIT_POLL);
         }
         self.processor
             .handle_winit_event(event_loop, WinitEvent::LoopExiting);
-        self.terminal = None;
+        self.terminals.clear();
+        self.waiting.clear();
         self.window = None;
     }
+}
+
+/// Whether a terminal has sound or video, which goes on out of sight.
+fn plays(window: &WindowContext) -> bool {
+    let tracks = window.automation_vivid_tracks();
+    tracks["tracks"].as_array().is_some_and(|tracks| {
+        tracks
+            .iter()
+            .any(|track| matches!(track["kind"].as_str(), Some("audio" | "video")))
+    })
 }
 
 /// Whether an event is the user operating a terminal.

@@ -29,7 +29,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 mod macos {
     use std::cell::RefCell;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
     use std::rc::Rc;
@@ -278,6 +278,8 @@ mod macos {
     #[derive(Default)]
     struct Report {
         times: Vec<Duration>,
+        /// Those of the switches back to a terminal that was kept.
+        returns: Vec<Duration>,
         /// Total time spent in each phase of a switch.
         phases: BTreeMap<&'static str, Duration>,
         descriptors: Vec<usize>,
@@ -337,6 +339,11 @@ mod macos {
         }
         let times = &report.times;
         println!("{} switches: {}", times.len(), summary(times));
+        println!(
+            "  {} back to a kept terminal: {}",
+            report.returns.len(),
+            summary(&report.returns)
+        );
         for (phase, total) in &report.phases {
             println!("  {phase}: {:?} each", *total / times.len() as u32);
         }
@@ -452,8 +459,12 @@ mod macos {
 
     /// Alternate between the sessions, asking for another place each time. Then rename tabs from
     /// outside.
+    ///
+    /// Every other round leaves by detaching, so that terminals are started and ended as well as
+    /// kept.
     fn pilot(switches: usize, world: Rc<World>, report: Rc<RefCell<Report>>) -> app::Pilot {
         let mut goal: Option<(Address, Place, Instant)> = None;
+        let mut detached = BTreeSet::new();
         let mut start = Start::Listing;
         let mut rename: Option<(String, Instant)> = None;
         let started = Instant::now();
@@ -462,9 +473,8 @@ mod macos {
             let mut report = report.borrow_mut();
             let phase = match &model.terminal {
                 Terminal::Preparing(_) => Some("1 checking the target"),
-                Terminal::Replacing(_) => Some("2 closing the previous terminal"),
-                Terminal::Attaching { .. } => Some("3 attaching"),
-                Terminal::Settling(_) => Some("4 going to the place"),
+                Terminal::Attaching { .. } => Some("2 attaching"),
+                Terminal::Settling(_) => Some("3 going to the place"),
                 Terminal::None(_) | Terminal::Live(_) => None,
             };
             if let Some(phase) = phase {
@@ -527,7 +537,13 @@ mod macos {
                     }
                     return Some(Vec::new());
                 }
-                report.times.push(since.elapsed());
+                let time = since.elapsed();
+                let turn = report.times.len();
+                report.times.push(time);
+                // Both sessions have been visited after two switches.
+                if !detached.remove(session) && turn >= 2 {
+                    report.returns.push(time);
+                }
                 report.descriptors.push(descriptors());
                 if report.times.len() == switches {
                     return Some(Vec::new());
@@ -552,8 +568,14 @@ mod macos {
                     Place::Pane { tab, pane }
                 }
             };
+            let mut actions = Vec::new();
+            if (turn / 2) % 2 == 1 {
+                detached.insert(world.goals[(turn + 1) % 2].clone());
+                actions.push(Action::Detach);
+            }
             goal = Some((session.clone(), place, Instant::now()));
-            Some(vec![Action::Open { session, place }])
+            actions.push(Action::Open { session, place });
+            Some(actions)
         })
     }
 

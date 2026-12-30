@@ -12,7 +12,7 @@ A desktop browser for vvmux sessions with an embedded Vivido terminal and an age
 | `model` | Decides everything, as messages in and effects out | Do I/O, or read a clock |
 | `worker` | Carries out effects off the main thread | Decide anything |
 | `ui` | Paints and takes input in logical pixels | Know the window or the platform |
-| `host`, `platform`, `app` | One Vivido child window and the event loop | Run on anything but macOS yet |
+| `host`, `platform`, `app` | The Vivido child windows and the event loop | Run on anything but macOS yet |
 
 The first two are in `crates/gvmux-core`, which the mobile service in `crates/gvmux-server` shares.
 
@@ -41,7 +41,12 @@ builds every command for it, which keeps the rest of the code from asking where 
 - **Nothing is typed into a session before it is confirmed.** Input reaches the terminal only while
   `Model::typing_terminal` names it.
 - **Nothing is sent to a blocked agent.** Text plus Return could answer its question.
-- **One terminal at a time.** The next one starts after the previous one's process is reaped.
+- **One terminal on screen, a few kept behind it.** Attaching to a server costs several logins, so
+  the terminal of a session the user leaves stays attached out of sight (`MAX_KEPT`, `KEEP`) and is
+  back at once. It is not focused, so its agents do not count as seen, and it keeps its size. One
+  with sound or video is closed instead, because Vivido plays on out of sight.
+- **A session never has two terminals.** The next one starts after the previous one's process is
+  reaped, which until then holds the session's media.
 - **Never wait on the main thread.** Vivido's `WindowContext` waits for its process when dropped, so
   the host hangs up first and lets the exit close the window. Quitting is the one exception: it
   waits up to a second, because `vvssh` cannot end once nobody reads what it still writes.
@@ -55,8 +60,10 @@ builds every command for it, which keeps the rest of the code from asking where 
   exists. Never print an environment.
 - `platform/macos.rs` ports placement and focus from `vivida/src/platform/macos.rs`. Keep fixes to
   either in step with the other and with vvbox.
-- Effects have contracts: `CloseTerminal` is always answered by `TerminalClosed`, and a failed
-  `Attach` as well. The model waits for them without a timeout.
+- Effects have contracts: every `Attach` ends with one `TerminalClosed`, also when it failed, unless
+  `CloseTerminal` came before the terminal was started.
+- Vivido stops watching a program once writing to it fails. Report nothing, such as a change of
+  focus, to a terminal that is being closed.
 
 ## Checks
 
@@ -71,8 +78,9 @@ cargo run --release --example soak -- 100
 
 `tests/sessions.rs` uses real servers in private directories and two sessions whose tabs and panes
 have the same numbers. The soak opens the real window, creates a session, switches 100 times
-beside a second terminal, and fails on leftover processes, clients or descriptors, on pauses of the
-window, and on changes that show up late. It takes about half a minute.
+beside a second terminal, half of them back to a kept one, and fails on leftover processes, clients
+or descriptors, on pauses of the window, and on changes that show up late. It takes about half a
+minute.
 
 Servers are tested with a stand-in for `ssh` that runs commands in a second private world and can
 be cut off. A real one is needed after changing `client/ssh.rs` or how terminals start or end. Both

@@ -169,7 +169,7 @@ fn update(status: AgentStatus) -> chat::Update {
 }
 
 fn is_close(effect: &Effect) -> bool {
-    matches!(effect, Effect::CloseTerminal)
+    matches!(effect, Effect::CloseTerminal(_))
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn opening_verifies_attaches_moves_and_only_then_allows_typing() {
     desk.list(&[("api", "a")]);
     desk.answer_reads("api", &layout("i", 4, 1));
 
-    desk.model.open(&here("api"), Place::Tab(2));
+    desk.model.open(&here("api"), Place::Tab(2), desk.now);
     assert_eq!(desk.model.typing_terminal(), None);
     desk.answer_reads("api", &layout("i", 4, 1));
     let ticket = desk.attached("api", "i");
@@ -206,11 +206,11 @@ fn switching_keeps_the_old_terminal_until_the_new_target_is_verified() {
     desk.list(&[("api", "a"), ("docs", "d")]);
     desk.answer_reads("api", &layout("i", 1, 1));
     desk.answer_reads("docs", &layout("j", 1, 1));
-    desk.model.open(&here("api"), Place::Current);
+    desk.model.open(&here("api"), Place::Current, desk.now);
     let first = desk.settle("api", &layout("i", 1, 1));
     assert_eq!(desk.model.typing_terminal(), Some(first));
 
-    desk.model.open(&here("docs"), Place::Tab(1));
+    desk.model.open(&here("docs"), Place::Tab(1), desk.now);
     assert_eq!(desk.model.visible_terminal(), Some(first));
     assert_eq!(
         desk.model.typing_terminal(),
@@ -224,17 +224,13 @@ fn switching_keeps_the_old_terminal_until_the_new_target_is_verified() {
         "cancel returns to it"
     );
 
-    desk.model.open(&here("docs"), Place::Tab(1));
+    desk.model.open(&here("docs"), Place::Tab(1), desk.now);
     desk.answer_reads("docs", &layout("j", 1, 1));
     let effects = desk.take();
-    assert!(effects.iter().any(is_close));
-    assert!(
-        !effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::Attach { .. })),
-        "the old terminal has to be gone first"
-    );
-    desk.tell(Message::TerminalClosed(first));
+    assert!(!effects.iter().any(is_close));
+    assert!(effects.contains(&Effect::KeepTerminal(first)));
+    assert_eq!(desk.model.visible_terminal(), None);
+    desk.effects = effects;
     let second = desk.attached("docs", "j");
     assert_ne!(second, first);
 }
@@ -246,21 +242,24 @@ fn a_late_answer_for_an_abandoned_trip_is_ignored() {
     for name in ["a", "b", "c"] {
         desk.answer_reads(name, &layout(name, 1, 1));
     }
-    desk.model.open(&here("a"), Place::Current);
+    desk.model.open(&here("a"), Place::Current, desk.now);
     let first = desk.settle("a", &layout("a", 1, 1));
 
-    desk.model.open(&here("b"), Place::Current);
+    desk.model.open(&here("b"), Place::Current, desk.now);
     let delayed = desk.take();
-    desk.model.open(&here("c"), Place::Current);
+    desk.model.open(&here("c"), Place::Current, desk.now);
     for effect in delayed {
         if let Effect::Read { ticket, session } = effect {
             desk.tell(Message::Read(ticket, session, Ok(layout("b", 1, 1))));
         }
     }
-    assert!(!desk.take().iter().any(is_close), "b must not take over");
-    desk.model.open(&here("c"), Place::Current);
+    assert_eq!(
+        desk.model.visible_terminal(),
+        Some(first),
+        "b must not take over"
+    );
+    desk.model.open(&here("c"), Place::Current, desk.now);
     desk.answer_reads("c", &layout("c", 1, 1));
-    desk.tell(Message::TerminalClosed(first));
     desk.attached("c", "c");
     assert_eq!(desk.model.open_session(), Some(&here("c")));
 }
@@ -271,12 +270,12 @@ fn a_click_on_a_row_of_a_replaced_session_goes_nowhere() {
     desk.list(&[("api", "a"), ("docs", "d")]);
     desk.answer_reads("api", &layout("old", 1, 1));
     desk.answer_reads("docs", &layout("j", 1, 1));
-    desk.model.open(&here("docs"), Place::Current);
+    desk.model.open(&here("docs"), Place::Current, desk.now);
     let docs = desk.settle("docs", &layout("j", 1, 1));
     desk.take();
 
     desk.model
-        .open(&here("api"), Place::Pane { tab: 2, pane: 3 });
+        .open(&here("api"), Place::Pane { tab: 2, pane: 3 }, desk.now);
     // The replacement happens to have a tab and a pane with the same numbers.
     desk.answer_reads("api", &layout("new", 1, 1));
     let effects = desk.take();
@@ -295,9 +294,9 @@ fn a_click_on_a_row_of_a_replaced_session_goes_nowhere() {
 
     // Now that the row shows the new server, the same click is meant for it.
     desk.model
-        .open(&here("api"), Place::Pane { tab: 2, pane: 3 });
+        .open(&here("api"), Place::Pane { tab: 2, pane: 3 }, desk.now);
     desk.answer_reads("api", &layout("new", 1, 1));
-    assert!(desk.take().iter().any(is_close));
+    desk.attached("api", "new");
 }
 
 #[test]
@@ -305,11 +304,11 @@ fn moving_within_the_open_session_reuses_its_terminal() {
     let mut desk = Desk::new();
     desk.list(&[("api", "a")]);
     desk.answer_reads("api", &layout("i", 1, 1));
-    desk.model.open(&here("api"), Place::Current);
+    desk.model.open(&here("api"), Place::Current, desk.now);
     let ticket = desk.settle("api", &layout("i", 1, 1));
     desk.take();
 
-    desk.model.open(&here("api"), Place::Tab(2));
+    desk.model.open(&here("api"), Place::Tab(2), desk.now);
     desk.answer_reads("api", &layout("i", 1, 1));
     let effects = desk.take();
     assert!(!effects.iter().any(is_close));
@@ -326,12 +325,176 @@ fn moving_within_the_open_session_reuses_its_terminal() {
     assert!(desk.model.remark().is_some());
 }
 
+/// Two sessions with equal names, instances and numbers, both visited. The one on the server was
+/// left last, so its terminal is kept. Returns that terminal and the one on screen.
+fn visited() -> (Desk, Address, Address, Ticket, Ticket) {
+    let (mut desk, near, far) = networked();
+    let kept = desk.enter(&far, &layout("i", 1, 2));
+    let shown = desk.enter(&near, &layout("i", 1, 1));
+    desk.take();
+    (desk, near, far, kept, shown)
+}
+
+#[test]
+fn going_back_shows_the_kept_terminal_at_once_and_types_once_it_is_there() {
+    let (mut desk, near, far, kept, shown) = visited();
+    let place = Place::Pane { tab: 2, pane: 3 };
+    desk.model.open(&far, place, desk.now);
+    assert_eq!(desk.model.visible_terminal(), Some(kept), "without waiting");
+    assert_eq!(desk.model.typing_terminal(), None);
+    desk.read(&far, &layout("i", 1, 2));
+    let effects = desk.take();
+    assert!(effects.contains(&Effect::KeepTerminal(shown)));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| is_close(effect) || matches!(effect, Effect::Attach { .. })),
+        "{effects:?}"
+    );
+    let go = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Go {
+                ticket, session, ..
+            } if *session == far => Some(*ticket),
+            _ => None,
+        })
+        .unwrap();
+    desk.tell(Message::Went(go, Ok(())));
+    assert_eq!(desk.model.typing_terminal(), Some(kept));
+
+    // And the same the other way, as often as one likes.
+    desk.model.open(&near, Place::Current, desk.now);
+    assert_eq!(desk.model.visible_terminal(), Some(shown));
+    desk.read(&near, &layout("i", 1, 1));
+    assert_eq!(desk.model.typing_terminal(), Some(shown));
+}
+
+#[test]
+fn a_kept_terminal_is_closed_after_a_while() {
+    let (mut desk, near, far, kept, shown) = visited();
+    desk.wait(KEEP.checked_sub(Duration::from_secs(1)).unwrap());
+    assert!(!desk.take().iter().any(is_close));
+    let next = desk.model.tick(desk.now);
+    assert!(next <= desk.now + Duration::from_secs(1));
+    desk.wait(Duration::from_secs(1));
+    let closed = desk.take().into_iter().filter(is_close).collect::<Vec<_>>();
+    assert_eq!(closed, [Effect::CloseTerminal(kept)]);
+    assert_eq!(desk.model.typing_terminal(), Some(shown));
+    assert_eq!(desk.model.open_session(), Some(&near));
+
+    // Then it takes a new one.
+    desk.tell(Message::TerminalClosed(kept));
+    desk.model.open(&far, Place::Current, desk.now);
+    assert_eq!(desk.model.visible_terminal(), Some(shown));
+}
+
+#[test]
+fn only_a_few_terminals_are_kept() {
+    let mut desk = Desk::new();
+    let names = ["a", "b", "c", "d", "e"];
+    desk.list(&names.map(|name| (name, name)));
+    let mut tickets = Vec::new();
+    for name in &names[..4] {
+        tickets.push(desk.enter(&here(name), &layout(name, 1, 1)));
+        assert!(!desk.take().iter().any(is_close));
+    }
+    desk.model.open(&here("e"), Place::Current, desk.now);
+    desk.answer_reads("e", &layout("e", 1, 1));
+    let closed = desk.take().into_iter().filter(is_close).collect::<Vec<_>>();
+    assert_eq!(
+        closed,
+        [Effect::CloseTerminal(tickets[0])],
+        "the one left first"
+    );
+}
+
+#[test]
+fn a_kept_terminal_that_plays_is_closed_and_no_other() {
+    let (mut desk, _, _, kept, shown) = visited();
+    desk.tell(Message::TerminalPlays(shown));
+    assert!(!desk.take().iter().any(is_close), "that one is on screen");
+    desk.tell(Message::TerminalPlays(kept));
+    assert_eq!(desk.take(), [Effect::CloseTerminal(kept)]);
+    assert_eq!(desk.model.typing_terminal(), Some(shown));
+}
+
+#[test]
+fn a_kept_terminal_that_ends_is_not_missed() {
+    let (mut desk, _, far, kept, shown) = visited();
+    desk.tell(Message::TerminalClosed(kept));
+    assert_eq!(desk.model.typing_terminal(), Some(shown));
+    assert!(desk.model.remark().is_none());
+    desk.enter(&far, &layout("i", 1, 2));
+}
+
+#[test]
+fn a_kept_terminal_that_ends_during_the_way_back_is_replaced() {
+    let (mut desk, _, far, kept, _) = visited();
+    desk.model
+        .open(&far, Place::Pane { tab: 2, pane: 3 }, desk.now);
+    desk.read(&far, &layout("i", 1, 2));
+    let go = desk
+        .take()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Go { ticket, .. } => Some(ticket),
+            _ => None,
+        })
+        .unwrap();
+    desk.tell(Message::TerminalClosed(kept));
+    desk.tell(Message::Went(go, Ok(())));
+    assert_eq!(
+        desk.model.typing_terminal(),
+        None,
+        "there is no terminal to type into"
+    );
+    desk.read(&far, &layout("i", 1, 2));
+    assert!(
+        desk.take()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Attach { session, .. } if *session == far))
+    );
+}
+
+#[test]
+fn a_terminal_of_a_replaced_server_is_not_shown_again() {
+    let mut desk = Desk::new();
+    desk.list(&[("api", "a"), ("docs", "d")]);
+    desk.answer_reads("api", &layout("old", 1, 1));
+    let kept = desk.enter(&here("api"), &layout("old", 1, 1));
+    let shown = desk.enter(&here("docs"), &layout("j", 1, 1));
+    desk.tell(Message::Read(900, here("api"), Ok(layout("new", 1, 1))));
+    desk.take();
+    desk.model.open(&here("api"), Place::Current, desk.now);
+    assert_eq!(desk.model.visible_terminal(), Some(shown));
+    desk.answer_reads("api", &layout("new", 1, 1));
+    let effects = desk.take();
+    assert!(effects.contains(&Effect::CloseTerminal(kept)));
+    desk.effects = effects;
+    assert_ne!(desk.attached("api", "new"), kept);
+}
+
+#[test]
+fn equal_instances_on_two_computers_do_not_share_a_terminal() {
+    let (mut desk, near, far) = networked();
+    let first = desk.enter(&near, &layout("i", 1, 1));
+    desk.model.open(&far, Place::Current, desk.now);
+    desk.read(&far, &layout("i", 1, 2));
+    assert!(
+        desk.take()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Attach { session, .. } if *session == far))
+    );
+    assert_ne!(desk.model.typing_terminal(), Some(first));
+}
+
 #[test]
 fn a_terminal_that_is_never_accepted_is_given_up() {
     let mut desk = Desk::new();
     desk.list(&[("api", "a")]);
     desk.answer_reads("api", &layout("i", 1, 1));
-    desk.model.open(&here("api"), Place::Current);
+    desk.model.open(&here("api"), Place::Current, desk.now);
     desk.answer_reads("api", &layout("i", 1, 1));
     let ticket = desk.attached("api", "i");
     desk.wait(ATTACH_TIMEOUT);
@@ -346,7 +509,7 @@ fn a_terminal_that_closes_on_its_own_leaves_a_way_back() {
     let mut desk = Desk::new();
     desk.list(&[("api", "a")]);
     desk.answer_reads("api", &layout("i", 1, 1));
-    desk.model.open(&here("api"), Place::Current);
+    desk.model.open(&here("api"), Place::Current, desk.now);
     let ticket = desk.settle("api", &layout("i", 1, 1));
     desk.tell(Message::TerminalClosed(ticket + 100));
     assert_eq!(
@@ -473,7 +636,7 @@ fn a_lost_stream_is_retried_without_touching_the_terminal() {
             _ => None,
         })
         .unwrap();
-    desk.model.open(&here("api"), Place::Current);
+    desk.model.open(&here("api"), Place::Current, desk.now);
     let terminal = desk.settle("api", &layout("i", 1, 1));
     desk.tell(Message::Stream(watch, here("api"), Event::Lost));
     assert_eq!(desk.model.typing_terminal(), Some(terminal));
@@ -584,7 +747,7 @@ fn chatting() -> (Desk, Ticket, Ticket) {
     desk.list(&[("api", "a"), ("docs", "d")]);
     desk.answer_reads("api", &layout("i", 1, 1));
     desk.answer_reads("docs", &layout("j", 1, 1));
-    desk.model.open(&here("api"), Place::Current);
+    desk.model.open(&here("api"), Place::Current, desk.now);
     let terminal = desk.settle("api", &layout("i", 1, 1));
     desk.take();
     desk.model.open_chat(&here("docs"), 2, 3);
@@ -680,7 +843,7 @@ fn going_to_the_agents_terminal_follows_a_moved_pane() {
     let pane = moved.tabs[1].panes.pop().unwrap();
     moved.tabs[0].panes.push(pane);
     desk.tell(Message::Read(990, here("docs"), Ok(moved)));
-    desk.model.open_chat_terminal();
+    desk.model.open_chat_terminal(desk.now);
     assert!(desk.model.chat.is_none());
     let Terminal::Preparing(journey) = &desk.model.terminal else {
         panic!("{:?}", desk.model.terminal);
@@ -735,7 +898,7 @@ fn the_focused_pane_is_the_one_the_terminal_types_into() {
     });
     desk.answer_reads("api", &current);
     assert!(desk.model.focused().is_none(), "nothing is open");
-    desk.model.open(&here("api"), Place::Current);
+    desk.model.open(&here("api"), Place::Current, desk.now);
     let (_, tab, pane) = desk.model.focused().unwrap();
     assert_eq!((tab, pane.id), (2, 2));
     assert!(pane.agent.is_some());
@@ -846,7 +1009,7 @@ impl Desk {
 
     /// Open a session as far as a terminal that takes input.
     fn enter(&mut self, session: &Address, layout: &Layout) -> Ticket {
-        self.model.open(session, Place::Current);
+        self.model.open(session, Place::Current, self.now);
         self.read(session, layout);
         let attached = |effect| match effect {
             Effect::Attach {
@@ -1043,30 +1206,42 @@ fn removing_a_server_lets_go_of_everything_there_and_nothing_else() {
     let (mut desk, near, far) = networked();
     let terminal = desk.enter(&near, &layout("i", 1, 1));
     // A trip to the server ends where it began.
-    desk.model.open(&far, Place::Current);
+    desk.model.open(&far, Place::Current, desk.now);
     desk.model.disconnect(&there());
     let effects = desk.take();
     assert!(effects.contains(&Effect::Forget(there())));
-    assert!(!effects.contains(&Effect::CloseTerminal));
+    assert!(!effects.iter().any(is_close));
     assert_eq!(desk.model.typing_terminal(), Some(terminal));
     assert_eq!(desk.model.sessions.keys().collect::<Vec<_>>(), [&near]);
     assert_eq!(desk.model.machines.len(), 1);
 
+    // Nor does a terminal there stay behind out of sight.
     let (mut desk, near, far) = networked();
-    desk.enter(&far, &layout("i", 1, 2));
+    let kept = desk.enter(&far, &layout("i", 1, 2));
+    let terminal = desk.enter(&near, &layout("i", 1, 1));
+    desk.model.disconnect(&there());
+    assert!(desk.take().contains(&Effect::CloseTerminal(kept)));
+    assert_eq!(desk.model.typing_terminal(), Some(terminal));
+
+    let (mut desk, near, far) = networked();
+    let terminal = desk.enter(&far, &layout("i", 1, 2));
     desk.model.open_chat(&far, 1, 1);
     desk.model.disconnect(&there());
     let effects = desk.take();
-    assert!(effects.contains(&Effect::CloseChat) && effects.contains(&Effect::CloseTerminal));
+    assert!(
+        effects.contains(&Effect::CloseChat) && effects.contains(&Effect::CloseTerminal(terminal))
+    );
     assert_eq!(desk.model.terminal, Terminal::None(None));
     assert!(desk.model.chat.is_none());
 
     // On the way from the server to this computer, only the terminal has to go.
     let (mut desk, ..) = networked();
     let old = desk.enter(&far, &layout("i", 1, 2));
-    desk.model.open(&near, Place::Current);
+    desk.model.open(&near, Place::Current, desk.now);
     desk.model.disconnect(&there());
-    assert!(desk.take().contains(&Effect::CloseTerminal));
+    let effects = desk.take();
+    assert!(effects.contains(&Effect::CloseTerminal(old)));
+    desk.effects = effects;
     desk.tell(Message::TerminalClosed(old));
     desk.read(&near, &layout("i", 1, 1));
     assert!(

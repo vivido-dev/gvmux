@@ -46,6 +46,12 @@ const REMOTE_ATTACH_TIMEOUT: Duration = Duration::from_secs(25);
 /// maximum. It may be asleep for hours.
 const FIRST_RECONNECT: Duration = Duration::from_secs(5);
 const MAX_RECONNECT: Duration = Duration::from_secs(60);
+/// Terminals kept attached after the user left them, so that going back takes no new login. Each
+/// costs a few processes and connections; this covers going back and forth between a handful.
+const MAX_KEPT: usize = 3;
+/// How long one is kept. It still counts as attached, which can limit the size that other
+/// terminals get and keeps others from attaching to a single pane, so it must not stay for good.
+const KEEP: Duration = Duration::from_mins(10);
 /// How long a passing remark stays on screen.
 const REMARK_DURATION: Duration = Duration::from_secs(6);
 
@@ -154,8 +160,11 @@ pub enum Effect {
         /// The only server the terminal may attach to.
         instance: String,
     },
-    /// Stop the terminal. The session keeps running.
-    CloseTerminal,
+    /// Stop a terminal. The session keeps running.
+    CloseTerminal(Ticket),
+    /// Leave a terminal attached but out of sight, until it is shown again or closed. Answered by
+    /// [`Message::TerminalPlays`] if it does more than wait.
+    KeepTerminal(Ticket),
     /// Give the terminal the keyboard.
     FocusTerminal,
     /// Start reading an agent's conversation.
@@ -205,6 +214,8 @@ pub enum Message {
     TerminalReady(Ticket),
     /// The terminal is gone.
     TerminalClosed(Ticket),
+    /// A terminal out of sight plays sound or video.
+    TerminalPlays(Ticket),
     /// The conversation changed.
     Chat(Ticket, chat::Update),
     /// Answers [`Effect::Send`].
@@ -335,10 +346,8 @@ pub struct Target {
 pub enum Terminal {
     /// None. The text says why, if there is something to say.
     None(Option<String>),
-    /// Checking where to go. A terminal that is already open stays usable meanwhile.
+    /// Checking where to go. A terminal that is already open stays on screen meanwhile.
     Preparing(Journey),
-    /// Waiting for the previous terminal to go away.
-    Replacing(Journey),
     /// Started, and not yet accepted by the server.
     Attaching {
         /// The destination.
@@ -364,7 +373,8 @@ pub struct Journey {
     seen: Option<String>,
     /// The verified server, once known.
     instance: Option<String>,
-    /// The terminal in use until this trip needs its place.
+    /// The terminal on screen until this trip needs its place. It is the destination's own if
+    /// that one is still attached.
     previous: Option<Seat>,
 }
 
@@ -376,6 +386,13 @@ pub struct Seat {
     pub session: Address,
     /// The server.
     pub instance: String,
+}
+
+/// A terminal that stays attached after the user went elsewhere.
+#[derive(Clone, Debug)]
+struct Kept {
+    seat: Seat,
+    until: Instant,
 }
 
 /// An open chat.
@@ -434,6 +451,9 @@ pub struct Model {
     pub sessions: BTreeMap<Address, Session>,
     /// The terminal.
     pub terminal: Terminal,
+    /// Terminals to come back to, the one left first at the front. None is of the session that
+    /// `terminal` is about.
+    kept: Vec<Kept>,
     /// The open chat, shown instead of the terminal.
     pub chat: Option<Chat>,
     /// The session being created.
@@ -457,6 +477,7 @@ impl Model {
             machines: vec![Machine::new(Computer::This, chosen, now)],
             sessions: BTreeMap::new(),
             terminal: Terminal::None(None),
+            kept: Vec::new(),
             chat: None,
             creating: None,
             last_session: None,
@@ -562,15 +583,11 @@ impl Model {
         }
         // The other way around, the terminal in use during a trip may be on this computer.
         if let Terminal::Preparing(journey) = &mut self.terminal
-            && (journey.previous.as_ref()).is_some_and(|seat| seat.session.computer == computer)
+            && let Some(seat) = (journey.previous).take_if(|seat| seat.session.computer == computer)
         {
-            let journey = Journey {
-                previous: None,
-                ..journey.clone()
-            };
-            self.effects.push(Effect::CloseTerminal);
-            self.terminal = Terminal::Replacing(journey);
+            self.effects.push(Effect::CloseTerminal(seat.ticket));
         }
+        self.discard(|kept| kept.seat.session.computer == computer);
         if (self.creating.as_ref()).is_some_and(|session| session.computer == computer) {
             self.creation = None;
             self.creating = None;
@@ -647,7 +664,10 @@ impl Model {
     }
 
     /// Go to a place in a session, attaching if necessary.
-    pub fn open(&mut self, name: &Address, place: Place) {
+    ///
+    /// A terminal still attached to the session is on screen right away, and going there is the
+    /// same as moving within the open session.
+    pub fn open(&mut self, name: &Address, place: Place, now: Instant) {
         self.close_chat();
         let Some(session) = self.sessions.get(name) else {
             return;
@@ -657,25 +677,21 @@ impl Model {
             .as_ref()
             .map(|layout| layout.instance.clone());
         self.last_session = Some(name.clone());
-        let previous = match &self.terminal {
+        let mut previous = match &self.terminal {
             Terminal::Live(seat) => Some(seat.clone()),
             Terminal::Preparing(journey) => journey.previous.clone(),
             Terminal::None(_) => None,
             // Its terminal belongs to a trip that is being abandoned.
-            Terminal::Replacing(_) | Terminal::Attaching { .. } | Terminal::Settling(_) => {
-                let ticket = self.ticket();
-                self.effects.push(Effect::CloseTerminal);
-                self.terminal = Terminal::Replacing(Journey {
-                    ticket,
-                    session: name.clone(),
-                    place,
-                    seen,
-                    instance: None,
-                    previous: None,
-                });
-                return;
+            Terminal::Attaching { journey, .. } | Terminal::Settling(journey) => {
+                self.effects.push(Effect::CloseTerminal(journey.ticket));
+                None
             }
         };
+        if let Some(seat) = self.take_kept(name, seen.as_deref())
+            && let Some(left) = previous.replace(seat)
+        {
+            self.keep(left, now);
+        }
         let ticket = self.ticket();
         self.terminal = Terminal::Preparing(Journey {
             ticket,
@@ -700,21 +716,54 @@ impl Model {
                     .clone()
                     .map_or(Terminal::None(None), Terminal::Live);
             }
-            Terminal::Replacing(_) | Terminal::Attaching { .. } | Terminal::Settling(_) => {
-                self.effects.push(Effect::CloseTerminal);
-                self.terminal = Terminal::None(None);
-            }
+            Terminal::Attaching { .. } | Terminal::Settling(_) => self.detach(),
             Terminal::None(_) | Terminal::Live(_) => {}
         }
     }
 
     /// Close the terminal. The session keeps running.
     pub fn detach(&mut self) {
-        if matches!(self.terminal, Terminal::None(_)) {
-            return;
-        }
-        self.effects.push(Effect::CloseTerminal);
+        let ticket = match &self.terminal {
+            Terminal::None(_) => return,
+            Terminal::Live(seat) => Some(seat.ticket),
+            Terminal::Preparing(journey) => journey.previous.as_ref().map(|seat| seat.ticket),
+            Terminal::Attaching { journey, .. } | Terminal::Settling(journey) => {
+                Some(journey.ticket)
+            }
+        };
+        self.effects.extend(ticket.map(Effect::CloseTerminal));
         self.terminal = Terminal::None(None);
+    }
+
+    /// Leave a terminal attached for a while, in case the user comes back.
+    fn keep(&mut self, seat: Seat, now: Instant) {
+        self.effects.push(Effect::KeepTerminal(seat.ticket));
+        self.kept.push(Kept {
+            seat,
+            until: now + KEEP,
+        });
+        if self.kept.len() > MAX_KEPT {
+            let oldest = self.kept.remove(0);
+            self.effects.push(Effect::CloseTerminal(oldest.seat.ticket));
+        }
+    }
+
+    /// The terminal kept for a session, unless it belongs to another server than the one `seen`.
+    fn take_kept(&mut self, session: &Address, seen: Option<&str>) -> Option<Seat> {
+        let index = (self.kept.iter()).position(|kept| kept.seat.session == *session)?;
+        let seat = self.kept.remove(index).seat;
+        if seen.is_some_and(|seen| seen != seat.instance) {
+            self.effects.push(Effect::CloseTerminal(seat.ticket));
+            return None;
+        }
+        Some(seat)
+    }
+
+    /// Close the kept terminals that match.
+    fn discard(&mut self, matches: impl Fn(&Kept) -> bool) {
+        let closed = self.kept.extract_if(.., |kept| matches(kept));
+        self.effects
+            .extend(closed.map(|kept| Effect::CloseTerminal(kept.seat.ticket)));
     }
 
     /// Start a session and open it.
@@ -826,7 +875,7 @@ impl Model {
     }
 
     /// Go from a chat to the same agent's terminal.
-    pub fn open_chat_terminal(&mut self) {
+    pub fn open_chat_terminal(&mut self, now: Instant) {
         let Some(target) = self.chat.as_ref().map(|chat| chat.target.clone()) else {
             return;
         };
@@ -838,6 +887,7 @@ impl Model {
                 tab,
                 pane: target.pane,
             },
+            now,
         );
     }
 
@@ -925,7 +975,6 @@ impl Model {
             Terminal::None(_) => None,
             Terminal::Live(seat) => Some(&seat.session),
             Terminal::Preparing(journey)
-            | Terminal::Replacing(journey)
             | Terminal::Attaching { journey, .. }
             | Terminal::Settling(journey) => Some(&journey.session),
         }
@@ -1002,10 +1051,14 @@ impl Model {
             && *deadline <= now
         {
             let text = format!("{} did not accept the connection in time", journey.session);
-            self.effects.push(Effect::CloseTerminal);
+            self.effects.push(Effect::CloseTerminal(journey.ticket));
             self.terminal = Terminal::None(Some(text));
         }
+        self.discard(|kept| kept.until <= now);
         let mut next = now + SCAN_INTERVAL;
+        for kept in &self.kept {
+            next = next.min(kept.until);
+        }
         if let Some((_, until)) = &self.remark {
             next = next.min(*until);
         }
@@ -1177,6 +1230,8 @@ impl Model {
             Message::Created(ticket, name, result) => self.created(ticket, &name, result, now),
             Message::TerminalReady(ticket) => self.terminal_ready(ticket),
             Message::TerminalClosed(ticket) => self.terminal_closed(ticket, now),
+            // Nobody would know where the sound comes from, or see the video.
+            Message::TerminalPlays(ticket) => self.discard(|kept| kept.seat.ticket == ticket),
             Message::Chat(ticket, update) => {
                 if let Some(chat) = &mut self.chat
                     && chat.ticket == ticket
@@ -1360,27 +1415,26 @@ impl Model {
             Err(error) => return self.give_up(&journey, &error.to_string(), now),
         };
         // The terminal on screen may already show this server, so that only the place changes.
-        let here = journey
-            .previous
-            .as_ref()
-            .is_some_and(|seat| seat.instance == layout.instance);
+        let here = journey.previous.as_ref().is_some_and(|seat| {
+            seat.session == journey.session && seat.instance == layout.instance
+        });
         if arrived || here {
             self.go(journey, &layout);
             return;
         }
-        let journey = Journey {
+        let mut journey = Journey {
             instance: Some(layout.instance),
             ..journey
         };
-        if journey.previous.is_some() {
-            self.effects.push(Effect::CloseTerminal);
-            self.terminal = Terminal::Replacing(Journey {
-                previous: None,
-                ..journey
-            });
-        } else {
-            self.attach(journey, now);
+        if let Some(seat) = journey.previous.take() {
+            if seat.session == journey.session {
+                // The server it was attached to has been replaced.
+                self.effects.push(Effect::CloseTerminal(seat.ticket));
+            } else {
+                self.keep(seat, now);
+            }
         }
+        self.attach(journey, now);
     }
 
     /// Move the attached session to the journey's place, or finish if there is none.
@@ -1447,7 +1501,7 @@ impl Model {
             self.say(reason, now);
         } else {
             if !matches!(self.terminal, Terminal::Preparing(_)) {
-                self.effects.push(Effect::CloseTerminal);
+                self.effects.push(Effect::CloseTerminal(journey.ticket));
             }
             self.terminal = Terminal::None(Some(reason.to_owned()));
         }
@@ -1471,19 +1525,8 @@ impl Model {
     }
 
     fn terminal_closed(&mut self, ticket: Ticket, now: Instant) {
+        self.kept.retain(|kept| kept.seat.ticket != ticket);
         match &self.terminal {
-            Terminal::Replacing(journey) => {
-                let journey = journey.clone();
-                if journey.instance.is_some() {
-                    self.attach(journey, now);
-                } else {
-                    self.effects.push(Effect::Read {
-                        ticket: journey.ticket,
-                        session: journey.session.clone(),
-                    });
-                    self.terminal = Terminal::Preparing(journey);
-                }
-            }
             Terminal::Live(seat) if seat.ticket == ticket => {
                 let session = seat.session.clone();
                 let lost = (self.machine(&session.computer)).is_some_and(|machine| machine.lost);
@@ -1500,10 +1543,19 @@ impl Model {
                     .as_ref()
                     .is_some_and(|seat| seat.ticket == ticket) =>
             {
-                self.terminal = Terminal::Preparing(Journey {
+                // It may have been about to show the place. Start over with a new ticket, so that
+                // an answer about the old terminal does not pass for an arrival.
+                let journey = Journey {
+                    ticket: self.next_ticket,
                     previous: None,
                     ..journey.clone()
+                };
+                self.next_ticket += 1;
+                self.effects.push(Effect::Read {
+                    ticket: journey.ticket,
+                    session: journey.session.clone(),
                 });
+                self.terminal = Terminal::Preparing(journey);
             }
             Terminal::Attaching { journey, .. } | Terminal::Settling(journey)
                 if journey.ticket == ticket =>
@@ -1570,11 +1622,10 @@ impl Model {
                 instance: journey.instance.clone().unwrap_or_default(),
             });
             if matches!(result, Err(Error::Declined(Failure::Replaced))) {
-                let journey = Journey {
-                    previous: None,
-                    ..journey.clone()
-                };
-                self.effects.push(Effect::CloseTerminal);
+                let mut journey = journey.clone();
+                if let Some(seat) = journey.previous.take() {
+                    self.effects.push(Effect::CloseTerminal(seat.ticket));
+                }
                 self.give_up(&journey, &Failure::Replaced.to_string(), now);
                 return;
             }
@@ -1630,7 +1681,7 @@ impl Model {
                     },
                     retry: FIRST_RETRY,
                 });
-                self.open(name, Place::Current);
+                self.open(name, Place::Current, now);
             }
             Err(error) if error.is_uncertain() => {
                 self.say(format!("{error}. {name} may still appear in the list"), now);

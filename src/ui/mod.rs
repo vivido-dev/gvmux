@@ -317,7 +317,7 @@ impl Interface {
         match action {
             Action::Open { session, place } => {
                 self.focus = Focus::Terminal;
-                model.open(&session, place);
+                model.open(&session, place, now);
             }
             Action::OpenTab(index) => {
                 let place = model
@@ -328,7 +328,7 @@ impl Interface {
                     });
                 if let Some((session, tab)) = place {
                     self.focus = Focus::Terminal;
-                    model.open(&session, Place::Tab(tab));
+                    model.open(&session, Place::Tab(tab), now);
                 }
             }
             Action::Toggle(session) => model.toggle(&session),
@@ -339,7 +339,7 @@ impl Interface {
             }
             Action::OpenChatTerminal => {
                 self.focus = Focus::Terminal;
-                model.open_chat_terminal();
+                model.open_chat_terminal(now);
             }
             Action::SwitchView => return self.switch_view(model, now),
             Action::Cancel => {

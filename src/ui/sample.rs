@@ -215,7 +215,7 @@ pub fn model() -> Model {
 /// Open a session as far as a terminal that can be used.
 fn open(model: &mut Model, session: &Address, layout: &Layout) {
     let now = Instant::now();
-    model.open(session, Place::Current);
+    model.open(session, Place::Current, now);
     loop {
         let effects = model.take_effects();
         if effects.is_empty() {

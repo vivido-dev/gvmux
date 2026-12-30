@@ -84,6 +84,10 @@ Privacy & Security, Local Network.
 All other keys go to the terminal. Going to a tab or pane moves everybody who is attached to that
 session, exactly as it does inside vvmux.
 
+**Going back and forth.** The terminals of the last three sessions you left stay attached for ten
+minutes, so that going back to one is immediate. Until then vvmux counts gvmux among the clients of
+those sessions. One that plays sound or video is detached right away.
+
 **Conversations.** They are read from the files Claude Code and Codex keep, and only for agents
 that told vvmux which conversation they are having (install the agent's vvmux plugin for that).
 Start Codex with `codex --no-daemon`: the background server its windows otherwise share cannot tell

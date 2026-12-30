@@ -260,9 +260,10 @@ impl App {
             }) => {
                 let program = worker.program(&session.computer).cloned();
                 self.host
-                    .attach(event_loop, ticket, program, session.session, instance);
+                    .attach(event_loop, ticket, program, session, instance);
             }
-            Some(Effect::CloseTerminal) => self.host.close_terminal(),
+            Some(Effect::CloseTerminal(ticket)) => self.host.close(ticket),
+            Some(Effect::KeepTerminal(ticket)) => self.host.keep(ticket),
             Some(Effect::FocusTerminal) => self.interface.terminal_ready(),
             Some(Effect::ClearDraft(target)) => self.interface.clear_draft(&target),
             _ => {}
@@ -272,7 +273,7 @@ impl App {
     /// Bring the windows in line with the model and the interface.
     fn settle(&mut self) {
         self.interface.follow_chat(&self.model);
-        self.host.show(self.model.visible_terminal().is_some());
+        self.host.show(self.model.visible_terminal());
         let in_terminal =
             self.interface.focus == Focus::Terminal && self.model.typing_terminal().is_some();
         if self.keyboard_in_terminal != Some(in_terminal) {
@@ -597,7 +598,7 @@ impl App {
             MacOsMenuCommand::NewWindow => self.act(event_loop, Action::NameSession),
             MacOsMenuCommand::NewTab => self.act(event_loop, Action::NewTab),
             MacOsMenuCommand::CheckForUpdates => {}
-            // With a single terminal, Vivido would send these to it no matter where the
+            // With a single terminal running, Vivido would send these to it no matter where the
             // keyboard is.
             _ if self.host.has_keyboard() => {
                 if self.model.typing_terminal().is_some() {
@@ -628,6 +629,10 @@ impl App {
             return self.host.forward(event_loop, event);
         };
         match &event {
+            // Closing a terminal takes the keyboard from it, and Vivido would tell the program
+            // inside. If that has ended by then, writing fails, and Vivido no longer notices the
+            // end: the terminal would be there until it is killed.
+            WindowEvent::Focused(_) if self.host.is_closing(ticket) => return,
             WindowEvent::CloseRequested => return self.act(event_loop, Action::Detach),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::MouseInput {
@@ -750,7 +755,7 @@ impl ApplicationHandler<Event> for App {
                 ..frame
             });
         }
-        let wake = [retry, due.filter(|due| *due > now), self.host.deadline()]
+        let wake = [retry, due.filter(|due| *due > now), self.host.deadline(now)]
             .into_iter()
             .flatten()
             .chain(self.pilot.as_ref().map(|_| now + PILOT_INTERVAL))
