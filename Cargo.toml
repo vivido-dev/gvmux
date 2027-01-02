@@ -25,7 +25,7 @@ gvmux-core.workspace = true
 anyhow = "1"
 bytemuck = "1.25"
 home = "0.5"
-mimalloc = "0.1"
+mimalloc = "3.7"
 pulldown-cmark = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -35,7 +35,7 @@ vello = { version = "0.12", default-features = false, features = ["wgpu"] }
 vivid_sdk = { version = "1.5", path = "../vivid_sdk", features = [
   "vector-texture",
 ] }
-vivido = { version = "0.5.7", path = "../vivido" }
+vivido = { version = "0.5.8", path = "../vivido" }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 
 [target.'cfg(unix)'.dependencies]
