@@ -26,6 +26,15 @@ use tokio::{
     net::UnixStream,
 };
 
+/// Selects black on white for a line of the QR code.
+///
+/// Many scanners, including the one in the Android app, only find dark modules on a light
+/// background, and a dark terminal would show the opposite. These two are from the fixed part of
+/// the 256-color palette, because themes redefine the first 16 colors.
+const QR_COLORS: &str = "\x1b[38;5;16;48;5;231m";
+/// Returns to the terminal's own colors.
+const RESET_COLORS: &str = "\x1b[0m";
+
 pub(super) fn directory() -> Result<PathBuf> {
     let dir = home::home_dir()
         .context("Missing home")?
@@ -105,6 +114,18 @@ pub(super) fn authorized(dir: &Path, token: &str) -> bool {
         })
 }
 
+/// Draws `payload` as a QR code that scans the same under every terminal theme.
+fn qr_text(payload: &str) -> Result<String> {
+    let code = qrcode::QrCode::new(payload)?
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .build();
+    // Coloring each line on its own keeps the white from running on to the edge of the window.
+    Ok(code
+        .lines()
+        .map(|line| format!("{QR_COLORS}{line}{RESET_COLORS}\n"))
+        .collect())
+}
+
 pub(super) fn pair(dir: &Path) -> Result<()> {
     ensure!(
         io::stdout().is_terminal() && io::stdin().is_terminal(),
@@ -121,11 +142,7 @@ pub(super) fn pair(dir: &Path) -> Result<()> {
     listener.set_nonblocking(true)?;
     let code = random()?;
     let payload = json!({"host":host,"pin":pin,"code":code}).to_string();
-    let qr = qrcode::QrCode::new(payload.as_bytes())?;
-    println!(
-        "{}",
-        qr.render::<qrcode::render::unicode::Dense1x2>().build()
-    );
+    print!("{}", qr_text(&payload)?);
     println!("Scan or paste into gvmux within two minutes. Keep private.\n{payload}");
     let until = Instant::now() + Duration::from_secs(120);
     while Instant::now() < until {
@@ -198,6 +215,24 @@ pub(super) async fn enroll(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qr_code_is_dark_on_light_under_every_theme() {
+        let text = qr_text("pairing data").unwrap();
+        let rows = text
+            .lines()
+            .map(|line| {
+                line.strip_prefix(QR_COLORS)
+                    .and_then(|line| line.strip_suffix(RESET_COLORS))
+                    .expect("every line sets and resets its colors")
+            })
+            .collect::<Vec<_>>();
+        // The margin is background and the finder pattern in the corner is foreground, so the
+        // colors above make the modules the dark part.
+        assert!(rows[0].chars().all(|cell| cell == ' '));
+        assert!(rows[2].starts_with("    █▀▀▀▀▀█"));
+    }
+
     #[test]
     fn revocation_is_device_specific() {
         let root = tempfile::tempdir().unwrap();
