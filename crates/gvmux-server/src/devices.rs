@@ -114,6 +114,18 @@ pub(super) fn authorized(dir: &Path, token: &str) -> bool {
         })
 }
 
+/// Longest computer name sent to a phone, which shows it in narrow lists.
+const MAX_NAME: usize = 64;
+
+/// Shortens a host name to what a person calls the computer.
+fn computer_name(host: &str) -> String {
+    host.strip_suffix(".local")
+        .unwrap_or(host)
+        .chars()
+        .take(MAX_NAME)
+        .collect()
+}
+
 /// Draws `payload` as a QR code that scans the same under every terminal theme.
 fn qr_text(payload: &str) -> Result<String> {
     let code = qrcode::QrCode::new(payload)?
@@ -209,7 +221,8 @@ pub(super) async fn enroll(
     let mut file = File::create_new(host.dir.join(format!("device-{id}"))).map_err(|_| denied)?;
     file.write_all(digest(key.as_bytes()).as_bytes())
         .map_err(|_| denied)?;
-    Ok(Json(json!({"token":format!("{id}.{key}")})))
+    let name = computer_name(&gethostname::gethostname().to_string_lossy());
+    Ok(Json(json!({"token":format!("{id}.{key}"),"name":name})))
 }
 
 #[cfg(test)]
@@ -231,6 +244,13 @@ mod tests {
         // colors above make the modules the dark part.
         assert!(rows[0].chars().all(|cell| cell == ' '));
         assert!(rows[2].starts_with("    █▀▀▀▀▀█"));
+    }
+
+    #[test]
+    fn computer_names_are_short() {
+        assert_eq!(computer_name("studio.local"), "studio");
+        assert_eq!(computer_name("build.example.com"), "build.example.com");
+        assert_eq!(computer_name(&"é".repeat(200)), "é".repeat(MAX_NAME));
     }
 
     #[test]

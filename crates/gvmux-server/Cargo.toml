@@ -12,6 +12,7 @@ axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 rcgen = "0.14"
+gethostname = "1"
 home = "0.5"
 mimalloc = "3.7"
 serde = { version = "1", features = ["derive"] }

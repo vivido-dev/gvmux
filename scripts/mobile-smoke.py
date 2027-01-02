@@ -69,7 +69,9 @@ def exercise(home, env, address):
             future = pool.submit(request, "pair", device)
             read_until(b"Type yes")
             os.write(master, b"yes\n")
-            token = future.result()["token"]
+            result = future.result()
+            token = result["token"]
+            assert 0 < len(result["name"]) <= 64
         pair.wait(timeout=5)
         request("pair", device, 403)
     finally:
