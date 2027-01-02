@@ -1684,7 +1684,7 @@ dependencies = [
  "home",
  "image",
  "libc",
- "mimalloc 3.7.3",
+ "mimalloc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -1723,7 +1723,7 @@ dependencies = [
  "gvmux-core",
  "hex",
  "home",
- "mimalloc 0.1.19",
+ "mimalloc",
  "qrcode",
  "rcgen",
  "ring",
@@ -2270,15 +2270,6 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libmimalloc-sys"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a27252ec1d0c4e0dd6142cbc572da50b363ab56fc334f7aa8fadf295b2e24e74"
-dependencies = [
- "cmake",
-]
-
-[[package]]
-name = "libmimalloc-sys"
 version = "3.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c332fe7553efa50a4235f786c4d1c4f84c7d22ad125e0d5eeaaaf2bea28bbd2"
@@ -2426,20 +2417,11 @@ dependencies = [
 
 [[package]]
 name = "mimalloc"
-version = "0.1.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c52de2069999f01bd26436564dbe7de3a87898feeb7a0d0ff9eb20a05bb7ca0"
-dependencies = [
- "libmimalloc-sys 0.1.15",
-]
-
-[[package]]
-name = "mimalloc"
 version = "3.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e946aba5f3f43cc5637f603fb533f7506a17908d3a0a23a9c034892fb6602217"
 dependencies = [
- "libmimalloc-sys 3.7.3",
+ "libmimalloc-sys",
  "rustversion",
 ]
 
@@ -5013,7 +4995,7 @@ dependencies = [
  "log",
  "mac-usernotifications",
  "memchr",
- "mimalloc 3.7.3",
+ "mimalloc",
  "miow",
  "notify",
  "notify-rust",
