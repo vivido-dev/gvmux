@@ -40,7 +40,8 @@ Re-pair if the host address changes.
 - With Android SDK 37 and a Gradle-compatible JDK, set ANDROID_HOME and run
   `cd android-native && ./gradlew assembleDebug testDebugUnitTest`. The APK appears under
   `app/build/outputs/apk/debug/`. Android 9 or newer is required. Allow local network access
-  when requested. Camera permission is only needed for scanning.
+  when requested. Scanning uses the Google Play services code scanner, which needs no camera
+  permission. On a device without Play services, paste the pairing data.
 
 In **Sessions**, select a pane to inspect it without moving desktop focus. **Focus on host**
 changes shared focus after confirmation. New tabs become active on the computer. **Type** sends

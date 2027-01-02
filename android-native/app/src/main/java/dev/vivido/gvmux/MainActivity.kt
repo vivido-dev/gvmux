@@ -21,8 +21,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.*
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import java.util.UUID
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -106,7 +107,16 @@ private fun Pairing(connect: (Host) -> Unit) {
             }
         }
     }
-    val scan = rememberLauncherForActivityResult(ScanContract()) { it.contents?.let(::pair) }
+    val context = LocalContext.current
+    val scanner = remember {
+        GmsBarcodeScanning.getClient(
+            context,
+            GmsBarcodeScannerOptions.Builder()
+                .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                .enableAutoZoom()
+                .build(),
+        )
+    }
     Column(
         Modifier.verticalScroll(rememberScrollState()).padding(28.dp).widthIn(max = 460.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -126,11 +136,13 @@ private fun Pairing(connect: (Host) -> Unit) {
         Text("gvmux-server pair", fontFamily = FontFamily.Monospace)
         Button(
             {
-                scan.launch(
-                    ScanOptions()
-                        .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                        .setBeepEnabled(false)
-                )
+                message = ""
+                scanner
+                    .startScan()
+                    .addOnSuccessListener { it.rawValue?.let(::pair) }
+                    .addOnFailureListener {
+                        message = "Couldn’t open the scanner. Paste the pairing data instead."
+                    }
             },
             Modifier.fillMaxWidth(),
             enabled = !busy,
