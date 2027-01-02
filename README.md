@@ -8,8 +8,9 @@ gvmux only looks and attaches. Sessions belong to `vvmux`: they keep running whe
 you quit gvmux, and when it crashes. Everything you see here is also available from any terminal
 with `vvmux attach`.
 
-The desktop window runs on macOS. The [native iOS and Android companions](docs/mobile-architecture.md)
-connect to an opt-in service on macOS or Linux over a LAN or private VPN. They can browse sessions,
+The desktop window runs on macOS. The [native iOS and Android companions](docs/mobile-apps.md)
+connect to [vvmux_server](https://github.com/vivido-dev/vvmux_server), an opt-in service on macOS or
+Linux, over a LAN or private VPN. They can browse sessions,
 read and answer agents, and operate one text pane at a time.
 
 In the Mac app, click **Mobile devices…** to open the server and pairing controls in Terminal.
@@ -22,8 +23,9 @@ earlier versions cannot do that.
 
 To build it, check out the `dev` branches of [vivido](https://github.com/vivido-dev/vivido),
 [vivid_sdk](https://github.com/vivido-dev/vivid_sdk),
-[vivid_protocol](https://github.com/vivido-dev/vivid_protocol) and
-[vvte](https://github.com/vivido-dev/vvte) beside this directory.
+[vivid_protocol](https://github.com/vivido-dev/vivid_protocol),
+[vvte](https://github.com/vivido-dev/vvte) and
+[vvmux_server](https://github.com/vivido-dev/vvmux_server) beside this directory.
 
 ```sh
 cargo run --release           # from a terminal
@@ -111,5 +113,4 @@ Vivido configuration, including fonts, colors and key bindings.
 
 ## Develop
 
-Use `cargo test --workspace --all-targets` to include the shared core and mobile service.
 See [AGENTS.md](AGENTS.md) for how the code is organized and what to run.

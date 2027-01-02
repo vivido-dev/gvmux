@@ -22,7 +22,7 @@ name = "gvmux"
 path = "src/main.rs"
 
 [dependencies]
-gvmux-core.workspace = true
+gvmux-core = { version = "0.1", path = "../vvmux_server/crates/gvmux-core" }
 anyhow = "1"
 bytemuck = "1.25"
 home = "0.5"
@@ -139,11 +139,3 @@ struct_excessive_bools = "allow"
 similar_names = "allow"
 # Duplicate versions come from transitive dependencies outside this workspace's control.
 multiple_crate_versions = "allow"
-
-[workspace]
-members = ["crates/*"]
-default-members = [".", "crates/*"]
-resolver = "3"
-
-[workspace.dependencies]
-gvmux-core = { path = "crates/gvmux-core" }

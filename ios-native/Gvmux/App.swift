@@ -108,7 +108,7 @@ struct ComputerSettings: View {
       } header: {
         Text("Current device")
       } footer: {
-        Text("Revoke access on your computer with gvmux-server revoke followed by this ID.")
+        Text("Revoke access on your computer with vvmux_server revoke followed by this ID.")
       }
       Button("Forget computer", role: .destructive) {
         dismiss()
@@ -137,7 +137,7 @@ struct Pairing: View {
         Text(
           "On your Mac, open Mobile devices in gvmux. Start the server, then choose Pair a device. On Linux, run the pairing command while the server is running."
         ).foregroundStyle(.secondary)
-        Text("gvmux-server pair").font(.system(.body, design: .monospaced)).textSelection(.enabled)
+        Text("vvmux_server pair").font(.system(.body, design: .monospaced)).textSelection(.enabled)
           .padding().frame(maxWidth: .infinity, alignment: .leading).background(
             Color.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
         if DataScannerViewController.isSupported {

@@ -14,7 +14,11 @@ A desktop browser for vvmux sessions with an embedded Vivido terminal and an age
 | `ui` | Paints and takes input in logical pixels | Know the window or the platform |
 | `host`, `platform`, `app` | The Vivido child windows and the event loop | Run on anything but macOS yet |
 
-The first two are in `crates/gvmux-core`, which the mobile service in `crates/gvmux-server` shares.
+The first two are the crate `gvmux-core` in the [vvmux_server](https://github.com/vivido-dev/vvmux_server)
+checkout beside this one, which the host service for phones shares. Change it there.
+
+`ios-native` and `android-native` are the apps for phones. `docs/mobile-apps.md` describes them, and
+`docs/mobile-architecture.md` in vvmux_server is their contract with the host.
 
 ## Servers
 
@@ -71,8 +75,8 @@ Build `vvmux` first (`cargo build` in `../vvmux`), or set `GVMUX_TEST_VVMUX` to 
 
 ```sh
 cargo fmt --all --check
-cargo test --workspace --all-targets
-cargo clippy --workspace --all-targets -- -D warnings
+cargo test --all-targets
+cargo clippy --all-targets -- -D warnings
 cargo run --release --example soak -- 100
 ```
 

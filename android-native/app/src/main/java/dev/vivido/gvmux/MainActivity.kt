@@ -134,7 +134,7 @@ private fun Pairing(connect: (Host) -> Unit) {
         Text(
             "Start the mobile server on your computer, then run the pairing command in another terminal."
         )
-        Text("gvmux-server pair", fontFamily = FontFamily.Monospace)
+        Text("vvmux_server pair", fontFamily = FontFamily.Monospace)
         Button(
             {
                 message = ""
@@ -434,7 +434,7 @@ fun Workspace(
                             item {
                                 Button(add) { Text("Pair computer") }
                                 Text(
-                                    "Revoke access with gvmux-server revoke followed by the device ID.",
+                                    "Revoke access with vvmux_server revoke followed by the device ID.",
                                     Modifier.padding(vertical = 14.dp),
                                 )
                                 Row {

@@ -14,7 +14,7 @@ android {
         versionName = "0.1"
     }
     buildFeatures { compose = true }
-    sourceSets["test"].resources.srcDir("../../shared/fixtures")
+    sourceSets["test"].resources.srcDir("../../../vvmux_server/shared/fixtures")
 }
 
 dependencies {

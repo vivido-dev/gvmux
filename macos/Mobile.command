@@ -2,11 +2,11 @@
 # Run in Terminal so invitations and approvals stay on the host.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-server="$here/../MacOS/gvmux-server"
+server="$here/../MacOS/vvmux_server"
 if [ ! -x "$server" ]; then
-    server="$here/../target/debug/gvmux-server"
+    server="$here/../../vvmux_server/target/debug/vvmux_server"
     if [ ! -x "$server" ]; then
-        echo "Build the companion first with cargo build -p gvmux-server"
+        echo "Run cargo build in vvmux_server, beside gvmux, first"
         exit 1
     fi
 fi
@@ -23,7 +23,7 @@ case "$choice" in
         printf 'Listen address and port > '
         read -r address
         echo "Leave this window open. Choose Mobile devices again to pair. Press Control-C to stop."
-        exec "$server" serve "$address"
+        exec "$server" up --listen "$address"
         ;;
     2) exec "$server" pair ;;
     3)

@@ -31,6 +31,28 @@ class ContractTest {
     }
 
     @Test
+    fun input() {
+        val accepted = fixture("input").getJSONArray("accepted").objects()
+        val target = targets(fixture("directory"), "pin").first()
+        fun check(command: JSONObject) {
+            val example = accepted.first { it.getString("op") == command.getString("op") }
+            for (key in example.keys()) {
+                assertEquals(key, example[key].toString(), command[key].toString())
+            }
+        }
+        check(target.command("typing").put("text", "echo 你好"))
+        check(target.command("key").put("key", "c").put("modifiers", org.json.JSONArray(listOf("Ctrl"))))
+        val chat = fixture("chat")
+        check(
+            target
+                .command("prompt")
+                .put("identity", chat.getString("identity"))
+                .put("status", chat.getString("status"))
+                .put("text", "Go on")
+        )
+    }
+
+    @Test
     fun invitation() {
         val data = JSONObject().put("pin", "a".repeat(64)).put("code", "a".repeat(64))
         fun check(host: String) = Host.invitation(data.put("host", host).toString())

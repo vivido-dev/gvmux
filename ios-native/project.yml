@@ -23,7 +23,7 @@ targets:
     type: bundle.unit-test
     sources:
       - GvmuxTests
-      - path: ../shared/fixtures
+      - path: ../../vvmux_server/shared/fixtures
         buildPhase: resources
     dependencies:
       - target: Gvmux

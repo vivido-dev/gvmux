@@ -20,6 +20,40 @@ final class ContractTests: XCTestCase {
     XCTAssertEqual(String(grid.render(grid.rows[0]).characters), "你好 ")
     XCTAssertTrue(grid.rows[0].spans[1].cursor)
   }
+  func testConversation() throws {
+    let chat: Conversation = try fixture("chat")
+    XCTAssertTrue(chat.ready)
+    XCTAssertEqual(chat.items?.map(\.role), ["notice", "user", "tool", "agent"])
+    XCTAssertEqual(chat.items?[2].detail, "ls\nREADME.md")
+  }
+  func testInput() throws {
+    let url = try XCTUnwrap(
+      Bundle(for: Self.self).url(forResource: "input", withExtension: "json"))
+    let examples = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    let accepted = try XCTUnwrap(examples["accepted"] as? [[String: Any]])
+    let directory: Directory = try fixture("directory")
+    let target = directory.targets(on: "pin")[0]
+    func check(_ command: Command) throws {
+      let sent = try XCTUnwrap(
+        JSONSerialization.jsonObject(with: JSONEncoder().encode(command)) as? NSDictionary)
+      let example = try XCTUnwrap(accepted.first { $0["op"] as? String == command.op })
+      for (key, value) in example {
+        XCTAssertEqual(sent[key] as? NSObject, value as? NSObject, "\(command.op) \(key)")
+      }
+    }
+    var typing = target.command("typing")
+    typing.text = "echo 你好"
+    try check(typing)
+    var key = target.command("key")
+    key.key = "c"
+    key.modifiers = ["Ctrl"]
+    try check(key)
+    let chat: Conversation = try fixture("chat")
+    var prompt = target.command("prompt")
+    (prompt.identity, prompt.status, prompt.text) = (chat.identity, chat.status, "Go on")
+    try check(prompt)
+  }
   func testEndpoint() throws {
     let pin = String(repeating: "a", count: 64)
     func check(_ host: String) throws {

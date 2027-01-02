@@ -1,6 +1,0 @@
-{
-  "sessions": [
-    {"name":"api","layout":{"instance":"first","revision":3,"tabs":[{"id":1,"name":"Code","panes":[{"id":1,"agent":{"label":"Claude","status":"blocked","message":"Approve?"}}]}]}},
-    {"name":"docs","layout":{"instance":"second","revision":8,"tabs":[{"id":1,"name":null,"panes":[{"id":1,"agent":{"label":"Codex","status":"idle"}}]}]}}
-  ]
-}
