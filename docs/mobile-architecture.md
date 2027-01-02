@@ -32,6 +32,21 @@ Forgetting a host on a phone only removes the local credential. Revoke it on the
 Control-C stops the listener. Neither disconnecting nor stopping the listener ends a session.
 Re-pair if the host address changes.
 
+## Use several computers
+
+Run the service on every computer and pair each one with **Settings → Pair computer**. The app
+follows all of them at once. **Agents** lists the agents of every computer by what they need,
+**Sessions** is grouped by computer, and a new session asks where to start. With more than one
+computer, every pane shows which one it is on.
+
+Pairing takes the name of the computer, which can be changed in **Settings**. Computers with equal
+names also show their address. Pairing a computer again renews its access and keeps the name.
+
+Each computer has its own connection and credential. While one cannot be reached, its panes are
+hidden and it says “Reconnecting…”, and the others work as before. Forgetting one ends only its
+connection. A phone identifies a pane by computer, session instance, tab and pane, because
+everything but the computer can be equal on two of them.
+
 ## Build the apps
 
 - On macOS with Xcode and XcodeGen, run `cd ios-native && xcodegen generate` and open
@@ -64,7 +79,7 @@ Authorization headers over TLS. Never include them in URLs, diagnostics or comma
 | Endpoint | Use |
 | --- | --- |
 | GET /v1/health | Public protocol identifier |
-| POST /v1/pair | One-time enrollment using code and device ID |
+| POST /v1/pair | One-time enrollment using code and device ID, returns a token and the computer name |
 | GET /v1/capabilities | Authenticated feature list |
 | GET /v1/sessions | Session names and current layouts |
 | GET /v1/sessions/{name}/layout | Current layout for one name |

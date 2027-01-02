@@ -61,6 +61,7 @@ struct Frame: Decodable {
 struct Detail: View {
   let api: Connection
   let target: Target
+  let place: String
   let active: Bool
   @State var terminal = false
   @State var chat: Conversation?
@@ -79,6 +80,7 @@ struct Detail: View {
   @Environment(\.scenePhase) var phase
   var body: some View {
     VStack(spacing: 8) {
+      Text(place).font(.caption).foregroundStyle(.secondary).lineLimit(1)
       if target.pane.agent != nil {
         Picker("View", selection: $terminal) {
           Text("Chat").tag(false)

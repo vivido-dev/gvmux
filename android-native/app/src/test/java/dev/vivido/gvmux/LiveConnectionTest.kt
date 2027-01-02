@@ -19,10 +19,10 @@ class LiveConnectionTest {
         val command = JSONObject().put("op", "sessions")
         runBlocking {
             withTimeout(12000) {
-                assertEquals(2, targets(api.post(command)).size)
+                assertEquals(2, targets(api.post(command), "pin").size)
                 val received = CompletableDeferred<Int>()
                 val feed = launch {
-                    api.listen(command) { received.complete(it?.let(::targets)?.size ?: -1) }
+                    api.listen(command) { received.complete(it?.let { targets(it, "pin") }?.size ?: -1) }
                 }
                 try {
                     assertEquals(2, received.await())

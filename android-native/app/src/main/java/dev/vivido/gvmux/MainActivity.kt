@@ -44,11 +44,14 @@ class MainActivity : ComponentActivity() {
             val scheme =
                 if (dark) darkColorScheme(primary = Color(0xff60dfcb))
                 else lightColorScheme(primary = Color(0xff006b61))
+            val computers = remember { Computers(hosts) }
             fun save(updated: List<Host>) {
                 vault.save(updated)
                 hosts = updated
+                computers.follow(updated)
                 adding = false
             }
+            Follow(computers)
             val permission =
                 rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
                     if (!it)
@@ -67,13 +70,11 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
                     if (adding || hosts.isEmpty()) {
                         BackHandler(hosts.isNotEmpty()) { adding = false }
-                        Pairing { h -> save(listOf(h) + hosts.filterNot { it.pin == h.pin }) }
+                        Pairing { h -> save(Host.adding(h, hosts)) }
                     } else {
-                        key(hosts.first()) {
-                            Workspace(hosts, ::save, { adding = true }, theme) { t ->
-                                theme = t
-                                prefs.edit().putInt("theme", t).apply()
-                            }
+                        Workspace(computers, hosts, ::save, { adding = true }, theme) { t ->
+                            theme = t
+                            prefs.edit().putInt("theme", t).apply()
                         }
                     }
                 }
@@ -98,7 +99,7 @@ private fun Pairing(connect: (Host) -> Unit) {
                 message = "Confirm device $id on your computer."
                 val result =
                     Connection(h).post(JSONObject().put("id", id).put("code", code), "pair")
-                connect(Host(h.host, h.pin, result.getString("token")))
+                connect(Host(h.host, h.pin, result.getString("token"), result.optString("name")))
             } catch (_: Exception) {
                 message = "Couldn’t pair. Check the network and request a new code."
             } finally {
@@ -168,18 +169,81 @@ fun foreground(): Boolean {
     return state.isAtLeast(Lifecycle.State.RESUMED)
 }
 
+/** Keeps one subscription for every computer while the app is in front. */
+@Composable
+private fun Follow(computers: Computers) {
+    val active = foreground()
+    computers.all.forEach { computer ->
+        key(computer) {
+            LaunchedEffect(active) {
+                if (active)
+                    computer.api.listen(JSONObject().put("op", "sessions")) {
+                        computers.receive(it, computer)
+                    }
+                else computers.receive(null, computer)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ComputerRow(computer: Computer) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            computer.name,
+            Modifier.weight(1f, fill = false),
+            color = MaterialTheme.colorScheme.primary,
+            style = MaterialTheme.typography.titleMedium,
+        )
+        if (computer.targets == null) Text("Reconnecting…")
+    }
+}
+
+@Composable
+private fun NameDialog(
+    title: String,
+    initial: String,
+    confirm: String,
+    allowEmpty: Boolean,
+    close: () -> Unit,
+    done: (String) -> Unit,
+) {
+    var name by remember { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text(title) },
+        text = { OutlinedTextField(name, { name = it }, singleLine = true) },
+        confirmButton = {
+            TextButton(
+                {
+                    done(name)
+                    close()
+                },
+                enabled = allowEmpty || name.isNotBlank(),
+            ) {
+                Text(confirm)
+            }
+        },
+        dismissButton = { TextButton(close) { Text("Cancel") } },
+    )
+}
+
+private val statuses = listOf("blocked", "done", "working", "idle", "unknown")
+
 @Composable
 fun Workspace(
+    computers: Computers,
     hosts: List<Host>,
     save: (List<Host>) -> Unit,
     add: () -> Unit,
     theme: Int,
     setTheme: (Int) -> Unit,
 ) {
-    val api = remember { Connection(hosts.first()) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val active = foreground()
     val tabs = listOf("Agents", "Sessions", "Activity", "Settings")
     val icons =
         listOf(
@@ -189,46 +253,63 @@ fun Workspace(
             Icons.Default.Settings,
         )
     var page by remember { mutableIntStateOf(0) }
-    var all by remember { mutableStateOf<List<Target>?>(null) }
-    var selected by remember { mutableStateOf<String?>(null) }
     var query by remember { mutableStateOf("") }
-    var create by remember { mutableStateOf(false) }
-    var name by remember { mutableStateOf("") }
-    val activity = remember { mutableStateListOf<String>() }
-    fun action(c: JSONObject) {
+    var choosing by remember { mutableStateOf(false) }
+    var creating by remember { mutableStateOf<Computer?>(null) }
+    var renaming by remember { mutableStateOf<Host?>(null) }
+    fun action(computer: Computer, c: JSONObject) {
         scope.launch {
             try {
-                api.post(c)
+                computer.api.post(c)
             } catch (_: Exception) {
-                Toast.makeText(context, "Check the host before trying again", Toast.LENGTH_LONG)
+                Toast.makeText(
+                        context,
+                        "Check ${computer.name} before trying again",
+                        Toast.LENGTH_LONG,
+                    )
                     .show()
             }
         }
     }
-    LaunchedEffect(active) {
-        if (!active) {
-            all = null
-            return@LaunchedEffect
+    fun matching(rows: List<Target>) = rows.filter {
+        (it.title + " " + computers.place(it.location, it.computer)).contains(query, true)
+    }
+    fun LazyListScope.section(title: String, rows: List<Target>) {
+        item {
+            Text(
+                title,
+                Modifier.padding(vertical = 12.dp),
+                style = MaterialTheme.typography.titleMedium,
+            )
         }
-        api.listen(JSONObject().put("op", "sessions")) { frame ->
-            val next = frame?.let(::targets)
-            val previous = all
-            if (previous != null && next != null) {
-                next
-                    .filter { it.agent != null }
-                    .forEach { row ->
-                        if (previous.find { it.identity == row.identity }?.status != row.status) {
-                            activity.add(0, "${row.title} · ${row.status}\n${row.location}")
-                            if (activity.size > 100) activity.removeAt(100)
-                        }
+        items(rows, key = { it.identity }) { row ->
+            ListItem(
+                headlineContent = { Text(row.title) },
+                supportingContent = {
+                    Column {
+                        Text(computers.place(row.location, row.computer))
+                        row.agent
+                            ?.label("message")
+                            ?.takeIf { it.isNotEmpty() }
+                            ?.let { Text(it, maxLines = 2) }
                     }
-            }
-            if (next != null && next.none { it.identity == selected }) selected = null
-            all = next
+                },
+                leadingContent = {
+                    Icon(
+                        Icons.Default.Circle,
+                        null,
+                        Modifier.size(10.dp),
+                        tint =
+                            if (row.status == "blocked") Color(0xffe39136)
+                            else MaterialTheme.colorScheme.primary,
+                    )
+                },
+                modifier = Modifier.clickable { computers.selected = row.identity },
+            )
         }
     }
-    val current = all?.find { it.identity == selected }
-    BackHandler(selected != null) { selected = null }
+    val current = computers.current
+    BackHandler(computers.selected != null) { computers.selected = null }
     BoxWithConstraints {
         val wide = maxWidth >= 760.dp
         Row {
@@ -242,21 +323,35 @@ fun Workspace(
                     ) {
                         Text(tabs[page], style = MaterialTheme.typography.headlineLarge)
                         if (page < 2)
-                            IconButton({ create = true }, enabled = all != null) {
-                                Icon(Icons.Default.Add, "New session")
+                            Box {
+                                IconButton(
+                                    {
+                                        if (computers.all.size > 1) choosing = true
+                                        else creating = computers.all.firstOrNull()
+                                    },
+                                    enabled = computers.all.any { it.targets != null },
+                                ) {
+                                    Icon(Icons.Default.Add, "New session")
+                                }
+                                DropdownMenu(choosing, { choosing = false }) {
+                                    computers.all.forEach { computer ->
+                                        DropdownMenuItem(
+                                            { Text("New session on ${computer.name}") },
+                                            {
+                                                choosing = false
+                                                creating = computer
+                                            },
+                                            enabled = computer.targets != null,
+                                        )
+                                    }
+                                }
                             }
                     }
                     LazyColumn(
                         Modifier.weight(1f).fillMaxWidth(),
                         contentPadding = PaddingValues(horizontal = 16.dp),
                     ) {
-                        item {
-                            Text(
-                                if (all == null) "Reconnecting…" else hosts.first().host,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                        if (page < 2) {
+                        if (page < 2)
                             item {
                                 OutlinedTextField(
                                     query,
@@ -266,87 +361,74 @@ fun Workspace(
                                     label = { Text("Search") },
                                 )
                             }
-                            val rows =
-                                all.orEmpty().filter {
-                                    (it.title + " " + it.location).contains(query, true)
-                                }
+                        if (page == 0) {
+                            items(computers.all) { ComputerRow(it) }
                             val groups =
-                                if (page == 0)
-                                    rows
-                                        .filter { it.agent != null }
-                                        .groupBy { it.status }
-                                        .toSortedMap(
-                                            compareBy {
-                                                listOf(
-                                                        "blocked",
-                                                        "done",
-                                                        "working",
-                                                        "idle",
-                                                        "unknown",
-                                                    )
-                                                    .indexOf(it)
-                                            }
-                                        )
-                                else rows.groupBy { it.session }
-                            if (groups.isEmpty() && all != null)
+                                matching(computers.all.flatMap { it.targets.orEmpty() })
+                                    .filter { it.agent != null }
+                                    .groupBy { it.status }
+                                    .toSortedMap(compareBy { statuses.indexOf(it) })
+                            if (groups.isEmpty() && computers.all.any { it.targets != null })
                                 item {
                                     Text(
-                                        if (page == 0)
-                                            "No matching agents. Start Claude Code or Codex in a pane."
-                                        else "No matching sessions."
+                                        "No matching agents. Start Claude Code or Codex in a pane."
                                     )
                                 }
-                            groups.forEach { (section, entries) ->
-                                item {
-                                    Text(
-                                        if (page == 0 && section == "blocked") "Needs attention"
-                                        else section,
-                                        Modifier.padding(vertical = 12.dp),
-                                        style = MaterialTheme.typography.titleMedium,
-                                    )
-                                }
-                                items(entries, key = { it.identity }) { row ->
-                                    ListItem(
-                                        headlineContent = { Text(row.title) },
-                                        supportingContent = {
-                                            Text(row.location)
-                                            row.agent
-                                                ?.label("message")
-                                                ?.takeIf { it.isNotEmpty() }
-                                                ?.let { Text(it, maxLines = 2) }
-                                        },
-                                        leadingContent = {
-                                            Icon(
-                                                Icons.Default.Circle,
-                                                null,
-                                                Modifier.size(10.dp),
-                                                tint =
-                                                    if (row.status == "blocked") Color(0xffe39136)
-                                                    else MaterialTheme.colorScheme.primary,
-                                            )
-                                        },
-                                        modifier = Modifier.clickable { selected = row.identity },
-                                    )
-                                }
-                                if (page == 1)
+                            groups.forEach { (status, rows) ->
+                                section(if (status == "blocked") "Needs attention" else status, rows)
+                            }
+                        } else if (page == 1) {
+                            computers.all.forEach { computer ->
+                                item { ComputerRow(computer) }
+                                val groups =
+                                    matching(computer.targets.orEmpty()).groupBy { it.session }
+                                if (groups.isEmpty() && computer.targets != null)
+                                    item { Text("No matching sessions.") }
+                                groups.forEach { (session, rows) ->
+                                    section(session, rows)
                                     item {
-                                        TextButton({ action(entries.first().command("tab")) }) {
+                                        TextButton({
+                                            action(computer, rows.first().command("tab"))
+                                        }) {
                                             Text("+ New tab")
                                         }
                                     }
+                                }
                             }
                         } else if (page == 2) {
-                            if (activity.isEmpty()) item { Text("No recent changes") }
-                            items(activity) { Text(it, Modifier.padding(vertical = 12.dp)) }
+                            if (computers.activity.isEmpty()) item { Text("No recent changes") }
+                            items(computers.activity) {
+                                Text(
+                                    it.title + "\n" + computers.place(it.location, it.computer),
+                                    Modifier.padding(vertical = 12.dp),
+                                )
+                            }
                         } else {
-                            items(hosts) { h ->
+                            items(computers.all) { computer ->
+                                val host = computer.host
                                 ListItem(
-                                    headlineContent = { Text(h.host) },
-                                    supportingContent = { Text("Device " + h.token.take(16)) },
-                                    trailingContent = {
-                                        TextButton({ save(hosts - h) }) { Text("Forget") }
+                                    headlineContent = { Text(computer.name) },
+                                    supportingContent = {
+                                        Column {
+                                            Text(host.host)
+                                            Text("Device " + host.token.take(16))
+                                            if (computer.targets == null) Text("Reconnecting…")
+                                        }
                                     },
-                                    modifier = Modifier.clickable { save(listOf(h) + (hosts - h)) },
+                                    trailingContent = {
+                                        Row {
+                                            TextButton({
+                                                renaming = hosts.find { it.pin == computer.id }
+                                            }) {
+                                                Text("Rename")
+                                            }
+                                            TextButton({
+                                                save(hosts.filterNot { it.pin == computer.id })
+                                            }) {
+                                                Text("Forget")
+                                            }
+                                        }
+                                    },
                                 )
                             }
                             item {
@@ -370,7 +452,7 @@ fun Workspace(
                                 {
                                     page = i
                                     query = ""
-                                    selected = null
+                                    computers.selected = null
                                 },
                                 { Icon(icons[i], null) },
                                 label = { Text(s) },
@@ -379,26 +461,29 @@ fun Workspace(
                     }
                 }
             }
-            if (current != null)
-                key(current.identity, current.revision) { Detail(api, current) { selected = null } }
+            current?.let { (computer, target) ->
+                key(target.identity, target.revision) {
+                    Detail(computer.api, target, computers.place(target.location, computer.id)) {
+                        computers.selected = null
+                    }
+                }
+            }
         }
     }
-    if (create)
-        AlertDialog(
-            onDismissRequest = { create = false },
-            title = { Text("New session") },
-            text = { OutlinedTextField(name, { name = it }, singleLine = true) },
-            confirmButton = {
-                TextButton(
-                    {
-                        action(JSONObject().put("op", "create").put("session", name))
-                        create = false
-                        name = ""
-                    },
-                    enabled = name.isNotBlank(),
-                ) {
-                    Text("Create")
-                }
-            },
-        )
+    creating?.let { computer ->
+        NameDialog(
+            if (computers.all.size > 1) "New session on ${computer.name}" else "New session",
+            "",
+            "Create",
+            false,
+            { creating = null },
+        ) {
+            action(computer, JSONObject().put("op", "create").put("session", it))
+        }
+    }
+    renaming?.let { host ->
+        NameDialog("Name for ${host.host}", host.name, "Save", true, { renaming = null }) { name ->
+            save(hosts.map { if (it.pin == host.pin) it.named(name) else it })
+        }
+    }
 }

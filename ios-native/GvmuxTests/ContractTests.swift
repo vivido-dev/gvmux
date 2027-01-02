@@ -9,9 +9,10 @@ final class ContractTests: XCTestCase {
   }
   func testIdentity() throws {
     let directory: Directory = try fixture("directory")
-    XCTAssertEqual(directory.targets.map(\.id), ["first/1/1", "second/1/1"])
-    XCTAssertEqual(directory.targets[1].command("key").revision, 8)
-    XCTAssertEqual(directory.targets.first?.pane.agent?.status, "blocked")
+    let targets = directory.targets(on: "pin")
+    XCTAssertEqual(targets.map(\.id), ["pin/first/1/1", "pin/second/1/1"])
+    XCTAssertEqual(targets[1].command("key").revision, 8)
+    XCTAssertEqual(targets.first?.pane.agent?.status, "blocked")
     XCTAssertFalse(Conversation(identity: "id", status: "blocked", items: [], earlier: false).ready)
   }
   func testGrid() throws {
@@ -27,5 +28,67 @@ final class ContractTests: XCTestCase {
     try check("192.168.1.10:8080")
     XCTAssertThrowsError(try check("example.com:443/redirect"))
     XCTAssertThrowsError(try check("127.0.0.1:443@evil.com"))
+  }
+
+  let studio = Host(host: "192.168.1.8:8844", pin: "a", token: "one", name: "studio")
+  let laptop = Host(host: "192.168.1.9:8844", pin: "b", token: "two", name: "laptop")
+
+  @MainActor func testComputersWithEqualNumbersStayApart() throws {
+    let directory: Directory = try fixture("directory")
+    let computers = Computers()
+    computers.follow([studio, laptop], active: false)
+    let (first, second) = (computers.all[0], computers.all[1])
+    computers.receive(directory, from: first)
+    computers.receive(directory, from: second)
+    XCTAssertEqual(Set(computers.all.flatMap(\.targets).map(\.id)).count, 4)
+    XCTAssertTrue(try XCTUnwrap(computers.find("b/first/1/1")).0.api === second.api)
+    XCTAssertEqual(computers.place("api", on: "b"), "laptop  /  api")
+
+    // Losing one computer hides only its own panes.
+    computers.receive(nil, from: first)
+    XCTAssertNil(computers.find("a/first/1/1"))
+    XCTAssertNotNil(computers.find("b/first/1/1"))
+
+    computers.follow([laptop], active: false)
+    XCTAssertTrue(computers.all.first === second)
+    XCTAssertEqual(computers.place("api", on: "b"), "api")
+  }
+  @MainActor func testActivityBelongsToItsComputer() throws {
+    let before: Directory = try fixture("directory")
+    let url = try XCTUnwrap(
+      Bundle(for: Self.self).url(forResource: "directory", withExtension: "json"))
+    let after = try JSONDecoder().decode(
+      Directory.self,
+      from: Data(
+        String(contentsOf: url, encoding: .utf8).replacingOccurrences(of: "blocked", with: "done")
+          .utf8))
+    let computers = Computers()
+    computers.follow([studio, laptop], active: false)
+    for computer in computers.all { computers.receive(before, from: computer) }
+    computers.receive(after, from: computers.all[1])
+    XCTAssertEqual(computers.activity.map(\.computer), ["b"])
+    XCTAssertEqual(computers.activity.first?.status, "done")
+    computers.receive(after, from: computers.all[0])
+    computers.follow([studio], active: false)
+    XCTAssertEqual(computers.activity.map(\.computer), ["a"])
+  }
+  func testHostList() throws {
+    // A list saved before computers had names.
+    let old = try JSONDecoder().decode(
+      [Host].self, from: Data(#"[{"host":"192.168.1.8:8844","pin":"a","token":"old"}]"#.utf8))
+    XCTAssertEqual(Host.labels(old), ["a": "192.168.1.8:8844"])
+
+    var hosts = Host.adding(studio, to: Host.adding(laptop, to: old))
+    XCTAssertEqual(hosts.map(\.id), ["a", "b"])
+    XCTAssertEqual(hosts[0].token, "one")
+    hosts[0].name = "desk"
+    hosts = Host.adding(studio, to: hosts)
+    XCTAssertEqual(hosts[0].name, "desk")
+
+    hosts[0].name = "laptop"
+    XCTAssertEqual(
+      Host.labels(hosts), ["a": "laptop (192.168.1.8:8844)", "b": "laptop (192.168.1.9:8844)"])
+    XCTAssertNil(Host.name("  "))
+    XCTAssertEqual(Host.name(String(repeating: "x", count: 99))?.count, 64)
   }
 }

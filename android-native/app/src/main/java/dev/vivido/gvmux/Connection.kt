@@ -30,8 +30,34 @@ fun JSONArray.objects() = List(length()) { getJSONObject(it) }
 
 fun JSONObject.label(key: String) = if (isNull(key)) "" else getString(key)
 
-class Host(val host: String, val pin: String, val token: String) {
+/** A paired computer. [name] is what the user calls it, and empty in older pairings. */
+class Host(val host: String, val pin: String, val token: String, name: String = "") {
+    val name = name.trim().take(64)
+
+    fun named(name: String) = Host(host, pin, token, name)
+
     companion object {
+        /** A label for every computer. Those with equal names also show their address. */
+        fun labels(hosts: List<Host>): Map<String, String> {
+            val count = hosts.groupingBy { it.name.ifEmpty { it.host } }.eachCount()
+            return hosts.associate {
+                it.pin to
+                    when {
+                        it.name.isEmpty() -> it.host
+                        count[it.name] == 1 -> it.name
+                        else -> "${it.name} (${it.host})"
+                    }
+            }
+        }
+
+        /** Adds a computer. Pairing one again renews its access in place and keeps its name. */
+        fun adding(host: Host, hosts: List<Host>): List<Host> {
+            if (hosts.none { it.pin == host.pin }) return hosts + host
+            return hosts.map {
+                if (it.pin == host.pin) host.named(it.name.ifEmpty { host.name }) else it
+            }
+        }
+
         fun invitation(value: String): Pair<Host, String> {
             val data = JSONObject(value)
             val host = data.getString("host")
@@ -78,7 +104,13 @@ class Vault(context: Context) {
     fun save(hosts: List<Host>) {
         val data = JSONArray()
         hosts.forEach {
-            data.put(JSONObject().put("host", it.host).put("pin", it.pin).put("token", it.token))
+            data.put(
+                JSONObject()
+                    .put("host", it.host)
+                    .put("pin", it.pin)
+                    .put("token", it.token)
+                    .put("name", it.name)
+            )
         }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
@@ -92,7 +124,12 @@ class Vault(context: Context) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes, 0, 12))
         return JSONArray(String(cipher.doFinal(bytes, 12, bytes.size - 12))).objects().map {
-            Host(it.getString("host"), it.getString("pin"), it.getString("token"))
+            Host(
+                it.getString("host"),
+                it.getString("pin"),
+                it.getString("token"),
+                it.optString("name"),
+            )
         }
     }
 }
@@ -193,6 +230,7 @@ class Connection(val host: Host) {
 }
 
 class Target(
+    val computer: String,
     val session: String,
     val instance: String,
     val revision: Long,
@@ -213,7 +251,8 @@ class Target(
             )
             .firstOrNull { !it.isNullOrBlank() } ?: "Shell"
     val location = "$session  /  $tabName  /  Pane $id"
-    val identity = "$instance/$tab/$id"
+    /** Includes the computer, because instances and numbers may be equal on two of them. */
+    val identity = "$computer/$instance/$tab/$id"
 
     fun command(op: String) =
         JSONObject()
@@ -225,12 +264,13 @@ class Target(
             .put("pane", id)
 }
 
-fun targets(frame: JSONObject) =
+fun targets(frame: JSONObject, computer: String) =
     frame.getJSONArray("sessions").objects().flatMap { session ->
         val layout = session.getJSONObject("layout")
         layout.getJSONArray("tabs").objects().flatMap { tab ->
             tab.getJSONArray("panes").objects().map { pane ->
                 Target(
+                    computer,
                     session.getString("name"),
                     layout.getString("instance"),
                     layout.getLong("revision"),

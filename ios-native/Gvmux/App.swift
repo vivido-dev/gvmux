@@ -14,60 +14,110 @@ import VisionKit
 struct Root: View {
   @Environment(\.scenePhase) var phase
   @State var hosts = Host.load()
+  @State var computers = Computers()
   @State var adding = false
   @AppStorage("appearance") var appearance = 0
   var body: some View {
     Group {
-      if let host = hosts.first {
-        Workspace(host: host, active: phase == .active) {
-          NavigationStack {
-            Form {
-              Section("Computers") {
-                ForEach(hosts) { h in
-                  Button {
-                    hosts = [h] + hosts.filter { $0.id != h.id }
-                  } label: {
-                    HStack {
-                      Label(h.host, systemImage: "desktopcomputer")
-                      Spacer()
-                      if h == host { Image(systemName: "checkmark") }
-                    }
-                  }
-                  .swipeActions {
-                    Button("Forget", role: .destructive) { hosts.removeAll { $0.id == h.id } }
-                  }
-                }
-                Button("Pair computer") { adding = true }
-              }
-              Section("Current device") {
-                Text(host.device).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                Text("Revoke access on your computer with gvmux-server revoke followed by this ID.")
-                  .font(.footnote)
-              }
-              Picker("Appearance", selection: $appearance) {
-                Text("System").tag(0)
-                Text("Light").tag(1)
-                Text("Dark").tag(2)
-              }
-            }.navigationTitle("Settings")
-          }.tabItem { Label("Settings", systemImage: "gearshape") }
-        }.id(host).sheet(isPresented: $adding) { pairing }
-      } else {
+      if hosts.isEmpty {
         pairing
+      } else {
+        Workspace(computers: computers, active: phase == .active) {
+          settings.tabItem { Label("Settings", systemImage: "gearshape") }
+        }.sheet(isPresented: $adding) { pairing }
       }
     }
-    .onChange(of: hosts) { _, value in try? Host.save(value) }
+    .onChange(of: hosts) { _, value in
+      try? Host.save(value)
+      follow()
+    }
+    .onChange(of: phase, initial: true) { follow() }
     .privacySensitive().overlay {
       if phase != .active { Color(uiColor: .systemBackground).ignoresSafeArea() }
     }
   }
+  func follow() { computers.follow(hosts, active: phase == .active) }
+
+  var settings: some View {
+    NavigationStack {
+      Form {
+        Section("Computers") {
+          ForEach(computers.all) { c in
+            NavigationLink {
+              if let host = hosts.first(where: { $0.id == c.id }) {
+                ComputerSettings(host: host) { name in
+                  guard let i = hosts.firstIndex(where: { $0.id == c.id }) else { return }
+                  hosts[i].name = Host.name(name)
+                } forget: {
+                  hosts.removeAll { $0.id == c.id }
+                }
+              }
+            } label: {
+              ComputerLabel(computer: c)
+            }
+            .swipeActions {
+              Button("Forget", role: .destructive) { hosts.removeAll { $0.id == c.id } }
+            }
+          }
+          Button("Pair computer") { adding = true }
+        }
+        Picker("Appearance", selection: $appearance) {
+          Text("System").tag(0)
+          Text("Light").tag(1)
+          Text("Dark").tag(2)
+        }
+      }.navigationTitle("Settings")
+    }
+  }
   var pairing: some View {
     Pairing { h in
-      let updated = [h] + hosts.filter { $0.id != h.id }
+      let updated = Host.adding(h, to: hosts)
       try Host.save(updated)
       hosts = updated
       adding = false
     }
+  }
+}
+
+struct ComputerLabel: View {
+  let computer: Computer
+  var body: some View {
+    HStack {
+      Label(computer.name, systemImage: "desktopcomputer")
+      Spacer()
+      if computer.directory == nil { Text("Reconnecting…").foregroundStyle(.secondary) }
+    }
+  }
+}
+
+struct ComputerSettings: View {
+  let host: Host
+  let rename: (String) -> Void
+  let forget: () -> Void
+  @State var name = ""
+  @Environment(\.dismiss) var dismiss
+  var body: some View {
+    Form {
+      Section("Name") {
+        TextField(host.host, text: $name).autocorrectionDisabled()
+          .onSubmit { rename(name) }
+      }
+      Section("Address") { Text(host.host).textSelection(.enabled) }
+      Section {
+        Text(host.device).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+      } header: {
+        Text("Current device")
+      } footer: {
+        Text("Revoke access on your computer with gvmux-server revoke followed by this ID.")
+      }
+      Button("Forget computer", role: .destructive) {
+        dismiss()
+        forget()
+      }
+    }
+    .navigationTitle(host.name ?? host.host)
+    .onAppear { name = host.name ?? "" }
+    .onDisappear { rename(name) }
   }
 }
 
@@ -125,9 +175,10 @@ struct Pairing: View {
         message = "Confirm device \(id) on your computer."
         let result = try await Connection(host).post(
           JSONEncoder().encode(["code": code, "id": id]), path: "pair")
-        guard let token = try JSONDecoder().decode([String: String].self, from: result)["token"]
-        else { throw URLError(.badServerResponse) }
-        try connected(Host(host: host.host, pin: host.pin, token: token))
+        let reply = try JSONDecoder().decode([String: String].self, from: result)
+        guard let token = reply["token"] else { throw URLError(.badServerResponse) }
+        try connected(
+          Host(host: host.host, pin: host.pin, token: token, name: Host.name(reply["name"])))
       } catch { message = "Couldn’t pair. Check the network and request a new code." }
     }
   }
@@ -162,112 +213,120 @@ struct Scanner: UIViewControllerRepresentable {
 }
 
 struct Workspace<Settings: View>: View {
-  let settings: Settings
-  @State var api: Connection
+  let computers: Computers
   let active: Bool
-  @State var directory: Directory?
-  @State var activity = [String]()
+  @ViewBuilder let settings: Settings
   @State var search = ""
-  @State var create = false
+  @State var creating: Computer?
   @State var name = ""
-  @State var failure = false
-  init(host: Host, active: Bool, @ViewBuilder settings: () -> Settings) {
-    self.settings = settings()
-    _api = State(initialValue: Connection(host))
-    self.active = active
-  }
+  @State var failed: String?
 
   var body: some View {
     TabView {
       browser(true).tabItem { Label("Agents", systemImage: "sparkles") }
       browser(false).tabItem { Label("Sessions", systemImage: "terminal") }
       NavigationStack {
-        List(Array(activity.enumerated()), id: \.offset) { Text($0.element) }
-          .overlay {
-            if activity.isEmpty {
-              ContentUnavailableView("No recent changes", systemImage: "clock")
-            }
+        List(computers.activity) { change in
+          let place = computers.place(change.location, on: change.computer)
+          Text("\(change.title) · \(change.status)\n\(place)")
+        }
+        .overlay {
+          if computers.activity.isEmpty {
+            ContentUnavailableView("No recent changes", systemImage: "clock")
           }
-          .navigationTitle("Activity")
+        }
+        .navigationTitle("Activity")
       }.tabItem { Label("Activity", systemImage: "clock") }
       settings
-    }
-    .task(id: active) {
-      guard active else {
-        directory = nil
-        return
-      }
-      await api.subscribe(Command(op: "sessions"), as: Directory.self) { next in
-        if let previous = directory, let next {
-          let old = Dictionary(
-            previous.targets.map { ($0.id, $0.pane.agent?.status) },
-            uniquingKeysWith: { _, new in new })
-          for row in next.targets {
-            if let status = row.pane.agent?.status, (old[row.id] ?? nil) != status {
-              activity.insert("\(row.title) · \(status)\n\(row.location)", at: 0)
-            }
-          }
-          activity = Array(activity.prefix(100))
-        }
-        directory = next
-      }
     }
   }
 
   func browser(_ agents: Bool) -> some View {
     NavigationSplitView {
-      List {
-        Section {
-          Label(directory == nil ? "Reconnecting…" : api.host.host, systemImage: "desktopcomputer")
-            .foregroundStyle(.secondary)
-        }
-        if let directory {
-          if agents {
-            ForEach(["blocked", "done", "working", "idle", "unknown"], id: \.self) { status in
-              Section(status == "blocked" ? "Needs attention" : status.capitalized) {
-                ForEach(directory.targets.filter { $0.pane.agent?.status == status && matches($0) })
-                { target in row(target) }
-              }
-            }
-            if !directory.targets.contains(where: { $0.pane.agent != nil }) {
-              Text("No agents detected. Start Claude Code or Codex in a vvmux pane.")
-                .foregroundStyle(.secondary)
-            }
-          } else {
-            ForEach(directory.sessions) { s in
-              Section(s.name) {
-                ForEach(directory.targets.filter { $0.session.id == s.id && matches($0) }) {
-                  target in row(target)
-                }
-                Button("New tab") { act(Command(op: "tab", session: s.name, instance: s.id)) }
-              }
-            }
-          }
-        }
-      }.navigationTitle(agents ? "Agents" : "Sessions")
+      List { if agents { agentRows } else { sessionRows } }
+        .navigationTitle(agents ? "Agents" : "Sessions")
         .searchable(text: $search)
-        .toolbar { Button("New session", systemImage: "plus") { create = true } }
-        .alert("New session", isPresented: $create) {
+        .toolbar { newSession }
+        .alert(
+          "New session",
+          isPresented: Binding(get: { creating != nil }, set: { _ in creating = nil }),
+          presenting: creating
+        ) { computer in
           TextField("Session name", text: $name)
           Button("Create") {
-            act(Command(op: "create", session: name))
+            act(Command(op: "create", session: name), on: computer)
             name = ""
           }.disabled(name.isEmpty)
           Button("Cancel", role: .cancel) {}
+        } message: { computer in
+          if computers.all.count > 1 { Text("On \(computer.name)") }
         }
-        .alert("Check the host before trying again", isPresented: $failure) { Button("OK") {} }
+        .alert(
+          "Check \(failed ?? "the host") before trying again",
+          isPresented: Binding(get: { failed != nil }, set: { _ in failed = nil })
+        ) { Button("OK") {} }
     } detail: {
       ContentUnavailableView("Choose a pane", systemImage: "terminal")
     }
   }
+  @ViewBuilder var newSession: some View {
+    if computers.all.count > 1 {
+      Menu("New session", systemImage: "plus") {
+        ForEach(computers.all) { c in
+          Button(c.name) { creating = c }.disabled(c.directory == nil)
+        }
+      }
+    } else {
+      Button("New session", systemImage: "plus") { creating = computers.all.first }
+        .disabled(computers.all.first?.directory == nil)
+    }
+  }
+  @ViewBuilder var agentRows: some View {
+    let targets = computers.all.flatMap(\.targets)
+    Section { ForEach(computers.all) { ComputerLabel(computer: $0).foregroundStyle(.secondary) } }
+    ForEach(["blocked", "done", "working", "idle", "unknown"], id: \.self) { status in
+      let rows = targets.filter { $0.pane.agent?.status == status && matches($0) }
+      if !rows.isEmpty {
+        Section(status == "blocked" ? "Needs attention" : status.capitalized) {
+          ForEach(rows) { row($0) }
+        }
+      }
+    }
+    if computers.all.contains(where: { $0.directory != nil })
+      && !targets.contains(where: { $0.pane.agent != nil })
+    {
+      Text("No agents detected. Start Claude Code or Codex in a vvmux pane.")
+        .foregroundStyle(.secondary)
+    }
+  }
+  var sessionRows: some View {
+    ForEach(computers.all) { computer in
+      Section { ComputerLabel(computer: computer).font(.headline) }
+      ForEach(computer.directory?.sessions ?? []) { s in
+        let rows = computer.targets.filter { $0.session.id == s.id && matches($0) }
+        if search.isEmpty || !rows.isEmpty {
+          Section(s.name) {
+            ForEach(rows) { row($0) }
+            Button("New tab") {
+              act(Command(op: "tab", session: s.name, instance: s.id), on: computer)
+            }
+          }
+        }
+      }
+    }
+  }
   func matches(_ t: Target) -> Bool {
-    search.isEmpty || (t.title + " " + t.location).localizedCaseInsensitiveContains(search)
+    search.isEmpty
+      || (t.title + " " + computers.place(t.location, on: t.computer))
+        .localizedCaseInsensitiveContains(search)
   }
   func row(_ t: Target) -> some View {
     NavigationLink {
-      if let current = directory?.targets.first(where: { $0.id == t.id }) {
-        Detail(api: api, target: current, active: active).id(
-          current.id + String(current.session.layout.revision))
+      if let (computer, current) = computers.find(t.id) {
+        Detail(
+          api: computer.api, target: current,
+          place: computers.place(current.location, on: computer.id), active: active
+        ).id(current.id + String(current.session.layout.revision))
       } else {
         ContentUnavailableView("Pane unavailable", systemImage: "wifi.slash")
       }
@@ -278,12 +337,17 @@ struct Workspace<Settings: View>: View {
             width: 8, height: 8)
           Text(t.title).font(.headline)
         }
-        Text(t.location).font(.caption).foregroundStyle(.secondary)
+        Text(computers.place(t.location, on: t.computer)).font(.caption)
+          .foregroundStyle(.secondary)
         if let message = t.pane.agent?.message { Text(message).lineLimit(2) }
       }.padding(.vertical, 4)
     }
   }
-  func act(_ command: Command) {
-    Task { do { _ = try await api.post(JSONEncoder().encode(command)) } catch { failure = true } }
+  func act(_ command: Command, on computer: Computer) {
+    Task {
+      do { _ = try await computer.api.post(JSONEncoder().encode(command)) } catch {
+        failed = computer.name
+      }
+    }
   }
 }

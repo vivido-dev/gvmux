@@ -83,7 +83,7 @@ fun render(frame: JSONObject, lines: MutableMap<Int, AnnotatedString>, history: 
 }
 
 @Composable
-fun Detail(api: Connection, target: Target, back: () -> Unit) {
+fun Detail(api: Connection, target: Target, place: String, back: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val markdown = remember { Markwon.create(context) }
@@ -157,12 +157,10 @@ fun Detail(api: Connection, target: Target, back: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(10.dp)) {
         Row {
             IconButton(back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
-            Text(
-                target.title,
-                Modifier.weight(1f).padding(10.dp),
-                maxLines = 1,
-                style = MaterialTheme.typography.titleMedium,
-            )
+            Column(Modifier.weight(1f).padding(10.dp)) {
+                Text(target.title, maxLines = 1, style = MaterialTheme.typography.titleMedium)
+                Text(place, maxLines = 1, style = MaterialTheme.typography.bodySmall)
+            }
             TextButton({ confirm = true }, enabled = online && !busy) { Text("Focus on host") }
         }
         if (target.agent != null)

@@ -7,6 +7,8 @@ struct Host: Codable, Identifiable, Hashable {
   let host: String
   let pin: String
   let token: String
+  /// What the user calls this computer. Older pairings have none.
+  var name: String?
   var id: String { pin }
   var device: String { String(token.prefix(16)) }
 
@@ -19,6 +21,28 @@ struct Host: Codable, Identifiable, Hashable {
       [v.pin, v.code].allSatisfy({ $0.utf8.count == 64 && $0.allSatisfy(\.isHexDigit) })
     else { throw URLError(.badURL) }
     return (Host(host: v.host, pin: v.pin, token: ""), v.code)
+  }
+
+  static func name(_ text: String?) -> String? {
+    let name = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(64)
+    return name.isEmpty ? nil : String(name)
+  }
+  /// A label for every computer. Those with equal names also show their address.
+  static func labels(_ hosts: [Host]) -> [Host.ID: String] {
+    let count = Dictionary(hosts.map { ($0.name ?? $0.host, 1) }, uniquingKeysWith: +)
+    return Dictionary(
+      hosts.map { h in
+        guard let name = h.name else { return (h.id, h.host) }
+        return (h.id, count[name] == 1 ? name : "\(name) (\(h.host))")
+      }, uniquingKeysWith: { first, _ in first })
+  }
+  /// Adds a computer. Pairing one again renews its access in place and keeps its name.
+  static func adding(_ host: Host, to hosts: [Host]) -> [Host] {
+    guard let i = hosts.firstIndex(where: { $0.id == host.id }) else { return hosts + [host] }
+    var updated = hosts
+    updated[i] = host
+    updated[i].name = hosts[i].name ?? host.name
+    return updated
   }
 
   static var query: [String: Any] {
@@ -156,9 +180,11 @@ struct Command: Encodable, Sendable {
 }
 struct Directory: Decodable {
   let sessions: [Session]
-  var targets: [Target] {
+  func targets(on computer: Host.ID) -> [Target] {
     sessions.flatMap { s in
-      s.layout.tabs.flatMap { t in t.panes.map { Target(session: s, tab: t, pane: $0) } }
+      s.layout.tabs.flatMap { t in
+        t.panes.map { Target(computer: computer, session: s, tab: t, pane: $0) }
+      }
     }
   }
 }
@@ -187,10 +213,12 @@ struct Pane: Decodable, Identifiable {
   }
 }
 struct Target: Identifiable {
+  let computer: Host.ID
   let session: Session
   let tab: Tab
   let pane: Pane
-  var id: String { "\(session.id)/\(tab.id)/\(pane.id)" }
+  /// Includes the computer, because instances and numbers may be equal on two of them.
+  var id: String { "\(computer)/\(session.id)/\(tab.id)/\(pane.id)" }
   var title: String {
     pane.agent?.alias ?? pane.agent?.label ?? pane.name ?? pane.title ?? pane.program ?? "Shell"
   }
